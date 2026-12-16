@@ -2,23 +2,27 @@
 
 import math
 import os
+import queue
 import sys
 import threading
 
-from PySide6.QtCore import QFileInfo, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QCursor,
+    QDesktopServices,
     QFont,
     QGuiApplication,
     QIcon,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QRadialGradient,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
     QMenu,
@@ -27,38 +31,66 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from mixer_audio import AppEntry, collect_entries
+from i18n import make_tr, resolve_language
+from mixer_audio import (
+    AppEntry,
+    collect_entries,
+    current_default_output_id,
+    list_output_devices,
+    set_default_output,
+)
 from mixer_config import Config
+from settings_panel import REPO_NAME, REPO_OWNER, SettingsOverlay
+from startup import is_enabled as autostart_is_enabled
+from startup import set_enabled as autostart_set_enabled
 from themes import THEME_ORDER, THEMES, color
+from updater import UpdateChecker
 
-HOTKEY = "ctrl+alt+m"
+APP_VERSION = "1.1.0"
 
-SETTINGS_MIN_SIZE = 400
+SETTINGS_MIN_W = 470
+SETTINGS_MIN_H = 590
 CORNER_MARGIN = 24.0
 CONTROL_SIZE = 28.0
 CONTROL_MARGIN = 10.0
 CONTROL_GAP = 6.0
+OUTPUT_PILL_HEIGHT = 26.0
 
 DEFAULT_FONT_FAMILIES = ["Arial Rounded MT Bold", "Segoe UI", "Arial"]
 SYMBOL_FONT_FAMILIES = ["Segoe UI Symbol", "Segoe UI"]
 
-PANEL_THEME_LABELS = {
-    "wii": "Wii",
-    "dark": "Noite",
-    "neon": "Neon",
-    "classic": "Clássico",
-    "sakura": "Sakura",
-    "matrix": "Matrix",
+VALID_HOTKEY_TOKENS = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "shift": "shift",
+    "meta": "windows",
+    "win": "windows",
+    "super": "windows",
+    "cmd": "windows",
+    "windows": "windows",
 }
-PANEL_LAYOUT_LABELS = {"wheel": "Roda", "grid": "Grade", "list": "Lista"}
-PANEL_SIZE_LABELS = {"small": "Pequeno", "medium": "Médio", "large": "Grande"}
-PANEL_POSITIONS = (
-    ("center", "Centro", 1.8, False),
-    ("top-left", "↖", 1.0, True),
-    ("top-right", "↗", 1.0, True),
-    ("bottom-left", "↙", 1.0, True),
-    ("bottom-right", "↘", 1.0, True),
-)
+
+HOTKEY_KEY_ALIASES = {
+    "del": "delete",
+    "ins": "insert",
+    "pgup": "page up",
+    "pgdown": "page down",
+    "esc": "escape",
+    "return": "enter",
+    "print": "print screen",
+    "backspace": "backspace",
+    "space": "space",
+    "tab": "tab",
+    "home": "home",
+    "end": "end",
+    "left": "left",
+    "right": "right",
+    "up": "up",
+    "down": "down",
+    "pageup": "page up",
+    "pagedown": "page down",
+}
 
 
 def resource_path(relative):
@@ -74,11 +106,57 @@ def ui_font(size, bold=False, families=None):
     return font
 
 
+def css_color(spec, alpha=None, mul=1.0):
+    c = color(spec)
+    a = c.alpha() if alpha is None else int(alpha)
+    a = int(max(0, min(255, round(a * mul))))
+    return f"#{a:02x}{c.red():02x}{c.green():02x}{c.blue():02x}"
+
+
+def normalize_hotkey(text):
+    """Converte a combinacao do Qt ('Ctrl+Alt+M') para o formato do keyboard."""
+    raw = str(text or "").strip()
+    if not raw:
+        return "", "empty hotkey"
+    parts = [part.strip() for part in raw.split("+") if part.strip()]
+    if not parts:
+        return "", "empty hotkey"
+    key = parts[-1].lower()
+    modifiers = []
+    for part in parts[:-1]:
+        token = VALID_HOTKEY_TOKENS.get(part.lower())
+        if token is None:
+            return "", f"invalid modifier: {part}"
+        if token not in modifiers:
+            modifiers.append(token)
+    if key in VALID_HOTKEY_TOKENS:
+        return "", "missing key"
+    key = HOTKEY_KEY_ALIASES.get(key, key)
+    tokens = modifiers + [key]
+    return "+".join(tokens), ""
+
+
+def display_hotkey(combo):
+    text = str(combo or "").strip()
+    if not text:
+        return ""
+    seq = QKeySequence.fromString(text, QKeySequence.PortableText)
+    if not seq.isEmpty():
+        return seq.toString(QKeySequence.NativeText)
+    return text.upper()
+
+
 class SoundPop(QWidget):
-    def __init__(self, config=None):
-        super().__init__(
-            None,
-            Qt.Popup | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint,
+    def __init__(self, config=None, controller=None):
+        self.config = config or Config()
+        flags = Qt.Popup | Qt.FramelessWindowHint
+        if self.config.get("always_on_top", True):
+            flags |= Qt.WindowStaysOnTopHint
+        super().__init__(None, flags)
+        self.controller = controller
+        self.version = APP_VERSION
+        self.tr = make_tr(
+            resolve_language(self.config.get("language", "auto"))
         )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setMouseTracking(True)
@@ -86,11 +164,11 @@ class SoundPop(QWidget):
         self.setCursor(Qt.ArrowCursor)
         self.setWindowTitle("SoundPop")
 
-        self.config = config or Config()
         self.theme = THEMES["wii"]
         self._theme_key = "wii"
 
         self.entries = []
+        self.all_entries = []
         self.hover_index = -1
         self.drag_index = -1
         self.drag_mode = "vertical"
@@ -99,12 +177,16 @@ class SoundPop(QWidget):
         self.drag_start_y = 0.0
         self.drag_start_volume = 1.0
 
+        self.solo_process = None
+        self._solo_backup = {}
+
         self.center = QPointF(0, 0)
         self.show_settings = False
-        self._panel_buttons = []
         self._control_rects = {}
         self._hover_control = None
-        self._hover_panel = -1
+        self._devices = []
+        self._devices_signature = None
+        self._slow_tick = 0
 
         self._window_drag = False
         self._window_drag_moved = False
@@ -114,9 +196,14 @@ class SoundPop(QWidget):
         self._anim_time = 0.0
         self._hover_anim = {}
         self._open_anim = 1.0
+        self._intro_anim = 1.0
         self._timer = QTimer(self)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._tick)
+
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(2000)
+        self._live_timer.timeout.connect(self._on_live_tick)
 
         screen = QGuiApplication.primaryScreen()
         self._screen_geo = (
@@ -124,7 +211,12 @@ class SoundPop(QWidget):
             if screen is not None
             else QRect(0, 0, 1920, 1080)
         )
+
         self._apply_theme()
+        self.overlay = SettingsOverlay(self)
+        self.overlay.hide()
+        self.refresh_devices()
+        self.set_opacity(self.config.get("opacity", 1.0), save=False)
 
     # ------------------------------------------------------------ config
     def _apply_theme(self):
@@ -133,6 +225,9 @@ class SoundPop(QWidget):
             key = "wii"
         self._theme_key = key
         self.theme = THEMES[key]
+        overlay = getattr(self, "overlay", None)
+        if overlay is not None:
+            overlay.apply_theme()
 
     def _font(self, size, bold=False):
         return ui_font(
@@ -144,19 +239,24 @@ class SoundPop(QWidget):
     def _wave_color(self):
         return color(self.theme.get("wave", self.theme["ring_hover"]))
 
+    # ------------------------------------------------------------ lifecycle
     def open_on_screen(self, screen):
         geometry = screen.availableGeometry()
         self._screen_geo = geometry
-        self.entries = collect_entries()
         self.show_settings = False
-        self._panel_buttons = []
+        self.overlay.hide()
+        self._control_rects = {}
+        self._hover_control = None
+        self._window_drag = False
+        self._open_anim = 0.0
+        self._intro_anim = (
+            1.0 if self.config.get("reduce_motion", False) else 0.0
+        )
+        self._hover_anim = {}
         self.hover_index = -1
         self.drag_index = -1
-        self._window_drag = False
-        self._hover_control = None
-        self._hover_panel = -1
-        self._open_anim = 0.0
-        self._hover_anim = {}
+        self.refresh_entries(force=True)
+        self.refresh_devices()
         self._apply_theme()
         self._resize_and_position()
         self.setCursor(Qt.ArrowCursor)
@@ -164,43 +264,255 @@ class SoundPop(QWidget):
         self.raise_()
         self.activateWindow()
         self.setFocus()
+        if self.controller is not None:
+            self.controller.refresh_tray_menu()
         self._timer.start()
+        self._live_timer.start()
+
+    @staticmethod
+    def _ease_out_cubic(value):
+        value = max(0.0, min(1.0, float(value)))
+        return 1.0 - (1.0 - value) ** 3
+
+    @staticmethod
+    def _ease_out_back(value, overshoot=1.70158):
+        """Curva com leve overshoot, como uma bolha que estoura ao aparecer."""
+        value = max(0.0, min(1.0, float(value)))
+        c3 = overshoot + 1.0
+        return 1.0 + c3 * (value - 1.0) ** 3 + overshoot * (value - 1.0) ** 2
 
     def _tick(self):
-        self._anim_time += 0.04
+        reduce_motion = bool(self.config.get("reduce_motion", False))
+        if not reduce_motion:
+            self._anim_time += 0.04
+            if self._intro_anim < 1.0:
+                self._intro_anim = min(1.0, self._intro_anim + 0.055)
+        elif self._intro_anim < 1.0:
+            self._intro_anim = 1.0
         self._open_anim = min(1.0, self._open_anim + 0.12)
         count = len(self.entries)
         if len(self._hover_anim) != count:
             self._hover_anim = {i: 0.0 for i in range(count)}
         animating = False
         for i in range(count):
-            target = 1.0 if (i == self.hover_index or i == self.drag_index) else 0.0
+            target = (
+                1.0 if (i == self.hover_index or i == self.drag_index) else 0.0
+            )
             current = self._hover_anim.get(i, 0.0)
-            nxt = current + (target - current) * 0.28
-            if abs(nxt - target) < 0.01:
+            if reduce_motion:
                 nxt = target
             else:
-                animating = True
+                nxt = current + (target - current) * 0.28
+                if abs(nxt - target) < 0.01:
+                    nxt = target
+                else:
+                    animating = True
             self._hover_anim[i] = nxt
         if self.show_settings:
-            if self._theme_key == "matrix" or animating:
-                self.update()
             return
-        active = animating or self._theme_key == "matrix"
+        active = (
+            animating
+            or self._open_anim < 1.0
+            or self._intro_anim < 1.0
+            or (self._theme_key == "matrix" and not reduce_motion)
+        )
+        audio_active = False
         for entry in self.entries:
             entry.update_level()
             if entry.level > 0.004 or entry.peak > 0.004:
+                audio_active = True
+        if audio_active:
+            if reduce_motion:
+                self._slow_tick += 1
+                if self._slow_tick % 4 == 0:
+                    active = True
+            else:
                 active = True
         if active:
             self.update()
 
     def showEvent(self, event):
         self._timer.start()
+        self._live_timer.start()
         super().showEvent(event)
 
     def hideEvent(self, event):
         self._timer.stop()
+        self._live_timer.stop()
         super().hideEvent(event)
+
+    def _on_live_tick(self):
+        if (
+            not self.isVisible()
+            or self.show_settings
+            or self._window_drag
+            or self.drag_index >= 0
+        ):
+            return
+        self.refresh_entries()
+        before = self._devices_signature
+        self.refresh_devices()
+        if before != self._devices_signature and self.controller is not None:
+            self.controller.refresh_tray_menu()
+        self.update()
+
+    # ------------------------------------------------------------ entries
+    def _visible_entries(self, all_entries):
+        favorites = set(self.config.get("favorites", []))
+        hidden = set(self.config.get("hidden", []))
+        visible = [
+            entry
+            for entry in all_entries
+            if entry.process_name.lower() not in hidden
+        ]
+        visible.sort(
+            key=lambda entry: (
+                0 if entry.process_name.lower() in favorites else 1,
+                entry.name.lower(),
+            )
+        )
+        return visible
+
+    def refresh_entries(self, force=False):
+        if not force and (self.drag_index >= 0 or self._window_drag):
+            return False
+        try:
+            all_entries = collect_entries()
+        except Exception:
+            return False
+        old_hover = None
+        if 0 <= self.hover_index < len(self.entries):
+            old_hover = self.entries[self.hover_index].process_name.lower()
+        visible = self._visible_entries(all_entries)
+        old_order = [entry.process_name.lower() for entry in self.entries]
+        new_order = [entry.process_name.lower() for entry in visible]
+        changed = old_order != new_order
+        self.all_entries = all_entries
+        self.entries = visible
+        if self.solo_process is not None:
+            self._enforce_solo()
+        if old_hover is not None:
+            self.hover_index = next(
+                (
+                    index
+                    for index, entry in enumerate(self.entries)
+                    if entry.process_name.lower() == old_hover
+                ),
+                -1,
+            )
+        elif changed:
+            self.hover_index = -1
+        if changed:
+            self._hover_anim = {i: 0.0 for i in range(len(self.entries))}
+            self.drag_index = -1
+        return True
+
+    def _refresh_entries_and_update(self):
+        self.refresh_entries(force=True)
+        self.update()
+
+    # ------------------------------------------------------------ solo/quick
+    def _enforce_solo(self):
+        if not self.solo_process:
+            return
+        for entry in self.entries:
+            key = entry.process_name.lower()
+            if key == self.solo_process:
+                if entry.muted:
+                    entry.set_muted(False)
+            else:
+                if key not in self._solo_backup:
+                    self._solo_backup[key] = bool(entry.muted)
+                if not entry.muted:
+                    entry.set_muted(True)
+
+    def toggle_solo(self, index):
+        if not (0 <= index < len(self.entries)):
+            return
+        key = self.entries[index].process_name.lower()
+        if self.solo_process == key:
+            self.end_solo()
+            return
+        if self.solo_process is not None:
+            self.end_solo()
+        self._solo_backup = {
+            entry.process_name.lower(): bool(entry.muted)
+            for entry in self.entries
+        }
+        self.solo_process = key
+        self._enforce_solo()
+        self.update()
+
+    def end_solo(self):
+        if self.solo_process is None:
+            return
+        backup = self._solo_backup
+        self.solo_process = None
+        self._solo_backup = {}
+        for entry in self.entries:
+            key = entry.process_name.lower()
+            if key in backup:
+                if entry.muted != backup[key]:
+                    entry.set_muted(backup[key])
+            elif entry.muted:
+                entry.set_muted(False)
+        self.update()
+
+    def mute_all_active(self):
+        return bool(self.entries) and all(entry.muted for entry in self.entries)
+
+    def toggle_mute_all(self):
+        if not self.entries:
+            return
+        target = not self.mute_all_active()
+        for entry in self.entries:
+            entry.set_muted(target)
+        self.update()
+
+    def reset_all_volumes(self):
+        for entry in self.entries:
+            entry.set_volume(1.0)
+        self.update()
+
+    def reset_entry_volume(self, index):
+        if 0 <= index < len(self.entries):
+            self.entries[index].set_volume(1.0)
+            self.update()
+
+    # ------------------------------------------------------------ devices
+    def refresh_devices(self):
+        devices = list_output_devices()
+        signature = tuple(
+            (device.id, device.name, device.is_default) for device in devices
+        )
+        self._devices = devices
+        self._devices_signature = signature
+        return devices
+
+    def default_output_name(self):
+        for device in self._devices:
+            if device.is_default:
+                return device.short_name
+        return self.tr("output_none")
+
+    def set_output_device(self, device_id):
+        ok, error = set_default_output(device_id)
+        if ok:
+            self.refresh_devices()
+            if self.controller is not None:
+                self.controller.refresh_tray_menu()
+        return ok, error
+
+    def cycle_output_device(self):
+        devices = self.refresh_devices()
+        if not devices:
+            return False, "", "no devices"
+        index = next(
+            (i for i, device in enumerate(devices) if device.is_default), -1
+        )
+        target = devices[(index + 1) % len(devices)]
+        ok, error = self.set_output_device(target.id)
+        return ok, target.short_name, error
 
     # ------------------------------------------------------------ size/pos
     def _compute_size(self):
@@ -283,73 +595,451 @@ class SoundPop(QWidget):
         y = max(geo.top(), min(y, geo.bottom() - h + 1))
         return int(x), int(y)
 
+    def _sync_overlay_geometry(self):
+        overlay = getattr(self, "overlay", None)
+        if overlay is None:
+            return
+        margin = 10
+        overlay.setGeometry(
+            margin,
+            margin,
+            max(100, self.width() - margin * 2),
+            max(100, self.height() - margin * 2),
+        )
+
     def _resize_and_position(self, force_size=None):
         if force_size is not None:
             w, h = force_size
         else:
             w, h = self._compute_size()
+        if self.show_settings:
+            w = max(w, min(SETTINGS_MIN_W, self._screen_geo.width()))
+            h = max(h, min(SETTINGS_MIN_H, self._screen_geo.height()))
+        w = min(w, self._screen_geo.width())
+        h = min(h, self._screen_geo.height())
         x, y = self._position_for_size(w, h)
         self.setFixedSize(int(w), int(h))
         self.move(int(x), int(y))
         self.center = QPointF(w / 2.0, h / 2.0)
+        self._sync_overlay_geometry()
 
-    def _set_show_settings(self, value):
+    def _set_show_settings(self, value, tab_index=None):
+        value = bool(value)
         if value == self.show_settings:
+            if value and tab_index is not None:
+                self.overlay.rebuild(tab_index=tab_index)
+                self.overlay.show()
+                self.overlay.raise_()
             return
         if value:
-            w = min(
-                max(self.width(), SETTINGS_MIN_SIZE),
-                self._screen_geo.width(),
-            )
-            h = min(
-                max(self.height(), SETTINGS_MIN_SIZE),
-                self._screen_geo.height(),
-            )
+            w = min(max(self.width(), SETTINGS_MIN_W), self._screen_geo.width())
+            h = min(max(self.height(), SETTINGS_MIN_H), self._screen_geo.height())
             self.show_settings = True
+            self._intro_anim = 1.0
             self.hover_index = -1
             self.drag_index = -1
             self._window_drag = False
-            self._hover_panel = -1
+            self._hover_control = None
+            self._control_rects = {}
             self._resize_and_position(force_size=(w, h))
+            self.overlay.rebuild(
+                tab_index=0 if tab_index is None else int(tab_index)
+            )
+            self.overlay.show()
+            self.overlay.raise_()
         else:
             self.show_settings = False
-            self._hover_panel = -1
             self._hover_control = None
+            self.overlay.hide()
+            self.refresh_entries(force=True)
+            self.refresh_devices()
             self._resize_and_position()
-        self._panel_buttons = []
+            self._hover_anim = {}
+            self.setCursor(Qt.ArrowCursor)
         self.update()
 
-    def _handle_panel_action(self, action):
-        kind, value = action
-        if kind == "back":
-            self._set_show_settings(False)
+    def open_settings_tab(self, tab=0):
+        self._set_show_settings(True, tab_index=tab)
+
+    def close_overlay(self):
+        self._set_show_settings(False)
+
+    # ------------------------------------------------------------ settings API
+    def change_theme(self, key):
+        if key not in THEMES:
             return
-        if kind == "theme":
-            self.config.set("theme", value)
-            self._apply_theme()
-            self.config.save()
-            self.update()
+        self.config.set("theme", key)
+        self._apply_theme()
+        self.config.save()
+        self.update()
+
+    def change_layout(self, key):
+        if key not in ("wheel", "grid", "list"):
             return
-        if kind == "layout":
-            self.config.set("layout", value)
-            self.config.save()
-            self.update()
+        self.config.set("layout", key)
+        self.config.save()
+        self._resize_and_position()
+        self.update()
+
+    def change_size(self, key):
+        if key not in ("small", "medium", "large"):
             return
-        if kind == "size":
-            self.config.set("size", value)
-            self.config.save()
-            self.update()
+        self.config.set("size", key)
+        self.config.save()
+        self._resize_and_position()
+        self.update()
+
+    def change_position(self, key):
+        if key not in (
+            "center",
+            "top-left",
+            "top-right",
+            "bottom-left",
+            "bottom-right",
+            "custom",
+        ):
             return
-        if kind == "position":
-            self.config.set("position", value)
-            if value != "custom":
-                self.config.set("x", None)
-                self.config.set("y", None)
+        self.config.set("position", key)
+        if key != "custom":
+            self.config.set("x", None)
+            self.config.set("y", None)
+        self.config.save()
+        x, y = self._position_for_size(self.width(), self.height())
+        self.move(int(x), int(y))
+        self.update()
+
+    def set_opacity(self, value, save=True):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            value = 1.0
+        value = max(0.55, min(1.0, value))
+        self.config.set("opacity", value)
+        self.setWindowOpacity(value)
+        if save:
             self.config.save()
-            w, h = self.width(), self.height()
-            x, y = self._position_for_size(w, h)
-            self.move(int(x), int(y))
-            self.update()
+
+    def set_reduce_motion(self, enabled):
+        enabled = bool(enabled)
+        self.config.set("reduce_motion", enabled)
+        self.config.save()
+        if enabled:
+            self._anim_time = 0.0
+            self._hover_anim = {
+                i: (1.0 if i in (self.hover_index, self.drag_index) else 0.0)
+                for i in range(len(self.entries))
+            }
+        self.update()
+
+    def set_always_on_top(self, enabled):
+        enabled = bool(enabled)
+        self.config.set("always_on_top", enabled)
+        self.config.save()
+        was_visible = self.isVisible()
+        pos = self.pos()
+        if was_visible:
+            self.hide()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, enabled)
+        if was_visible:
+            self.show()
+            self.move(pos)
+            self.raise_()
+            self.activateWindow()
+
+    def set_start_minimized(self, enabled):
+        self.config.set("start_minimized", bool(enabled))
+        self.config.save()
+
+    def set_language(self, value):
+        if value not in ("auto", "pt", "en"):
+            return
+        self.config.set("language", value)
+        self.config.save()
+        self.tr = make_tr(resolve_language(value))
+        if self.controller is not None:
+            self.controller.refresh_tray_menu()
+        self.update()
+
+    def set_hotkey(self, text, kind="toggle"):
+        key = "hotkey" if kind == "toggle" else "hotkey_output"
+        combo, error = normalize_hotkey(text)
+        if not combo:
+            return False, error or "empty hotkey"
+        old = self.config.get(key) or ""
+        if self.controller is None:
+            self.config.set(key, combo)
+            self.config.save()
+            return True, ""
+        ok, error = self.controller.install_hotkey(kind, combo)
+        if not ok:
+            if old:
+                self.controller.install_hotkey(kind, old)
+            return False, error
+        self.config.set(key, combo)
+        self.config.save()
+        self.controller.refresh_tray_menu()
+        return True, ""
+
+    def set_autostart(self, enabled):
+        ok, error = autostart_set_enabled(bool(enabled))
+        if ok:
+            self.config.set("autostart", bool(enabled))
+            self.config.save()
+        return ok, error
+
+    def toggle_favorite(self, process_name):
+        key = str(process_name).lower()
+        favorites = list(self.config.get("favorites", []))
+        if key in favorites:
+            favorites.remove(key)
+        else:
+            favorites.append(key)
+            hidden = [
+                item
+                for item in self.config.get("hidden", [])
+                if item != key
+            ]
+            if len(hidden) != len(self.config.get("hidden", [])):
+                self.config.set("hidden", hidden)
+        self.config.set("favorites", favorites)
+        self.config.save()
+        self.refresh_entries(force=True)
+
+    def toggle_hidden(self, process_name):
+        key = str(process_name).lower()
+        hidden = list(self.config.get("hidden", []))
+        if key in hidden:
+            hidden.remove(key)
+        else:
+            hidden.append(key)
+            favorites = [
+                item
+                for item in self.config.get("favorites", [])
+                if item != key
+            ]
+            self.config.set("favorites", favorites)
+        self.config.set("hidden", hidden)
+        self.config.save()
+        self.refresh_entries(force=True)
+
+    def show_all_apps(self):
+        self.config.set("hidden", [])
+        self.config.save()
+        self.refresh_entries(force=True)
+
+    def save_profile(self, slot, name):
+        profiles = dict(self.config.get("profiles", {}) or {})
+        volumes = {}
+        muted = {}
+        source = self.all_entries or self.entries
+        for entry in source:
+            key = entry.process_name.lower()
+            volumes[key] = round(float(entry.volume), 4)
+            muted[key] = bool(entry.muted)
+        profiles[str(slot)] = {
+            "name": str(name or "").strip() or f"Perfil {slot}",
+            "volumes": volumes,
+            "muted": muted,
+            "device": current_default_output_id(),
+        }
+        self.config.set("profiles", profiles)
+        self.config.save()
+
+    def apply_profile(self, slot):
+        profiles = self.config.get("profiles", {}) or {}
+        profile = profiles.get(str(slot))
+        if not isinstance(profile, dict):
+            return False, 0
+        volumes = profile.get("volumes") or {}
+        muted = profile.get("muted") or {}
+        count = 0
+        source = self.all_entries or self.entries
+        for entry in source:
+            key = entry.process_name.lower()
+            if key in volumes:
+                try:
+                    volume = float(volumes[key])
+                except (TypeError, ValueError):
+                    volume = entry.volume
+                entry.apply_state(volume, bool(muted.get(key, False)))
+                count += 1
+            elif key in muted:
+                entry.set_muted(bool(muted[key]))
+                count += 1
+        device = profile.get("device")
+        if isinstance(device, str) and device:
+            ok, _error = set_default_output(device)
+            if ok:
+                self.refresh_devices()
+                if self.controller is not None:
+                    self.controller.refresh_tray_menu()
+        self.update()
+        return True, count
+
+    # ------------------------------------------------------------ overlay style
+    def overlay_stylesheet(self):
+        theme = self.theme
+        families = theme.get("font_families") or DEFAULT_FONT_FAMILIES
+        font_family = families[0]
+        if self._theme_key != "matrix":
+            font_family = DEFAULT_FONT_FAMILIES[0]
+        values = {
+            "@text@": css_color(theme["text"]),
+            "@text_dark@": css_color(theme["text_dark"]),
+            "@text_soft@": css_color(theme["text_soft"]),
+            "@accent@": css_color(theme["ring_hover"]),
+            "@active_bg@": css_color(theme["option_active_bg"]),
+            "@active_fg@": css_color(theme["option_active_fg"]),
+            "@option_bg@": css_color(theme["option_bg"]),
+            "@option_fg@": css_color(theme["option_fg"]),
+            "@control_hover@": css_color(theme["control_hover"]),
+            "@panel_border@": css_color(theme["panel_border"]),
+            "@card_outline@": css_color(theme["card_outline"]),
+            "@card_bg@": css_color(theme["card"][0], 205),
+            "@bar_track@": css_color(theme["bar_track"]),
+            "@muted@": css_color(theme["muted"]),
+            "@window_border@": css_color(theme["window_border"]),
+            "@font@": f'"{font_family}"',
+        }
+        qss = """
+QWidget#SoundPopOverlay {
+    background: transparent;
+    color: @text@;
+    font-family: @font@;
+}
+QWidget#SoundPopPage, QWidget#SoundPopViewport { background: transparent; }
+QLabel { background: transparent; color: @text@; }
+QLabel[role="title"] { color: @text_dark@; font-size: 19px; font-weight: 700; }
+QLabel[role="hint"] { color: @text_soft@; font-size: 11px; font-weight: 500; }
+QLabel[role="section"] { color: @text_dark@; font-size: 13px; font-weight: 700; padding-top: 2px; }
+QLabel[role="value"] { color: @text_soft@; font-size: 11px; font-weight: 700; }
+QLabel[role="normal"] { color: @text@; font-size: 12px; font-weight: 600; }
+QPushButton {
+    background-color: @option_bg@;
+    color: @option_fg@;
+    border: 1px solid @card_outline@;
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 16px;
+}
+QPushButton:hover { background-color: @control_hover@; border-color: @accent@; }
+QPushButton:pressed { background-color: @panel_border@; }
+QPushButton:checked {
+    background-color: @active_bg@;
+    color: @active_fg@;
+    border-color: @active_bg@;
+    font-weight: 700;
+}
+QPushButton:disabled {
+    color: @muted@;
+    border-color: @panel_border@;
+    background-color: @option_bg@;
+}
+QPushButton[small="true"] {
+    padding: 3px 8px;
+    font-size: 11px;
+    border-radius: 8px;
+    min-height: 12px;
+}
+QPushButton#SoundPopClose {
+    background-color: transparent;
+    border: 1px solid @card_outline@;
+    border-radius: 13px;
+    padding: 0px;
+    font-size: 13px;
+    min-height: 0px;
+}
+QPushButton#SoundPopClose:hover { background-color: @control_hover@; color: @muted@; }
+QTabWidget#SoundPopTabs::pane { border: none; background: transparent; top: 0px; }
+QTabWidget#SoundPopTabs QTabBar { background: transparent; }
+QTabWidget#SoundPopTabs QTabBar::tab {
+    background-color: @option_bg@;
+    color: @option_fg@;
+    border: 1px solid @card_outline@;
+    border-radius: 9px;
+    padding: 6px 9px;
+    margin-right: 4px;
+    margin-bottom: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    min-width: 50px;
+}
+QTabWidget#SoundPopTabs QTabBar::tab:hover { background-color: @control_hover@; }
+QTabWidget#SoundPopTabs QTabBar::tab:selected {
+    background-color: @active_bg@;
+    color: @active_fg@;
+    border-color: @active_bg@;
+    font-weight: 700;
+}
+QScrollArea#SoundPopScroll { background: transparent; border: none; }
+QScrollArea#SoundPopScroll > QWidget > QWidget { background: transparent; }
+QFrame#SoundPopCard {
+    background-color: @card_bg@;
+    border: 1px solid @card_outline@;
+    border-radius: 12px;
+}
+QLineEdit, QKeySequenceEdit {
+    background-color: @option_bg@;
+    color: @text_dark@;
+    border: 1px solid @panel_border@;
+    border-radius: 8px;
+    padding: 5px 8px;
+    selection-background-color: @accent@;
+    selection-color: @active_fg@;
+    font-size: 12px;
+}
+QLineEdit:focus, QKeySequenceEdit:focus { border: 1px solid @accent@; }
+QCheckBox {
+    color: @text@;
+    font-size: 12px;
+    font-weight: 600;
+    spacing: 8px;
+    background: transparent;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1px solid @panel_border@;
+    background-color: @option_bg@;
+}
+QCheckBox::indicator:hover { border-color: @accent@; }
+QCheckBox::indicator:checked {
+    background-color: @active_bg@;
+    border: 1px solid @active_bg@;
+}
+QSlider::groove:horizontal { height: 6px; background: @bar_track@; border-radius: 3px; }
+QSlider::sub-page:horizontal { background: @accent@; border-radius: 3px; }
+QSlider::handle:horizontal {
+    width: 16px;
+    margin: -5px 0;
+    border-radius: 8px;
+    background: @active_bg@;
+    border: 1px solid @window_border@;
+}
+QToolButton {
+    background: transparent;
+    border: none;
+    color: @text_soft@;
+    font-size: 16px;
+    padding: 1px;
+}
+QToolButton:hover { color: @accent@; }
+QToolButton[favorite="true"] { color: @accent@; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 0; }
+QScrollBar::handle:vertical {
+    background: @panel_border@;
+    border-radius: 4px;
+    min-height: 26px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+"""
+        for key, value in values.items():
+            qss = qss.replace(key, value)
+        return qss
 
     # ------------------------------------------------------------ layout
     def _wheel_positions(self):
@@ -494,12 +1184,6 @@ class SoundPop(QWidget):
                 return key
         return None
 
-    def _panel_button_at(self, pos):
-        for index, button in enumerate(self._panel_buttons):
-            if button["rect"].contains(pos):
-                return index
-        return -1
-
     def _set_volume_from_slider(self, index, x):
         items = self._list_layout()
         if not (0 <= index < len(items)):
@@ -557,7 +1241,7 @@ class SoundPop(QWidget):
 
     def _paint_ambient(self, painter):
         w, h = self.width(), self.height()
-        t = self._anim_time
+        t = 0.0 if self.config.get("reduce_motion", False) else self._anim_time
 
         glow = QRadialGradient(
             w * (0.5 + 0.16 * math.sin(t * 0.35)),
@@ -626,7 +1310,7 @@ class SoundPop(QWidget):
 
     def _paint_matrix_rain(self, painter):
         w, h = self.width(), self.height()
-        t = self._anim_time
+        t = 0.0 if self.config.get("reduce_motion", False) else self._anim_time
         col_w = 20.0
         columns = int(w / col_w) + 1
         rain = color(self.theme.get("wave", "#00ff41"))
@@ -736,6 +1420,18 @@ class SoundPop(QWidget):
         entry = self.entries[index]
         anim = self._hover_anim.get(index, 0.0)
         hovered = anim > 0.02
+        intro = self._intro_anim
+        painter.save()
+        if intro < 1.0:
+            delay = min(0.34, index * min(0.05, 0.34 / max(1, len(self.entries))))
+            local = max(0.0, min(1.0, (intro - delay) / 0.60))
+            pop = self._ease_out_back(local)
+            scale = max(0.001, pop)
+            rise = 12.0 * (1.0 - self._ease_out_cubic(local))
+            painter.setOpacity(painter.opacity() * min(1.0, local * 2.5))
+            painter.translate(x, y + rise)
+            painter.scale(scale, scale)
+            painter.translate(-x, -y)
         draw_radius = radius * (1.0 + 0.07 * anim)
         cy = y - 3.5 * anim
 
@@ -855,13 +1551,24 @@ class SoundPop(QWidget):
             label,
         )
 
-        painter.setPen(
-            color(self.theme["muted"] if entry.muted else self.theme["text_soft"])
-        )
+        solo = self.solo_process == entry.process_name.lower()
+        if solo:
+            status = self.tr("solo")
+        elif entry.muted:
+            status = self.tr("muted")
+        else:
+            status = f"{int(round(entry.volume * 100))}%"
         painter.setFont(self._font(status_size, bold=True))
-        status = (
-            "MUDO" if entry.muted else f"{int(round(entry.volume * 100))}%"
-        )
+        if solo:
+            painter.setPen(color(self.theme["ring_fill"]))
+        else:
+            painter.setPen(
+                color(
+                    self.theme["muted"]
+                    if entry.muted
+                    else self.theme["text_soft"]
+                )
+            )
         painter.drawText(
             QRectF(
                 x - label_width / 2.0,
@@ -872,9 +1579,19 @@ class SoundPop(QWidget):
             Qt.AlignCenter,
             status,
         )
+        painter.restore()
 
     def _paint_center(self, painter):
         cx, cy = self.center.x(), self.center.y()
+        intro = self._intro_anim
+        painter.save()
+        if intro < 1.0:
+            local = max(0.0, min(1.0, (intro - 0.28) / 0.62))
+            pop = max(0.001, self._ease_out_back(local, 1.35))
+            painter.setOpacity(painter.opacity() * min(1.0, local * 2.5))
+            painter.translate(cx, cy)
+            painter.scale(pop, pop)
+            painter.translate(-cx, -cy)
         positions = self._wheel_positions()
         if positions:
             ring_radius = math.hypot(positions[0][0] - cx, positions[0][1] - cy)
@@ -922,9 +1639,12 @@ class SoundPop(QWidget):
 
             painter.setPen(color(self.theme["accent_text"]))
             painter.setFont(self._font(22, bold=True))
-            text = (
-                "Mudo" if entry.muted else f"{int(round(entry.volume * 100))}%"
-            )
+            if self.solo_process == entry.process_name.lower():
+                text = self.tr("solo")
+            elif entry.muted:
+                text = self.tr("muted_title")
+            else:
+                text = f"{int(round(entry.volume * 100))}%"
             painter.drawText(
                 QRectF(cx - 85, cy - 32, 170, 38),
                 Qt.AlignCenter,
@@ -968,7 +1688,7 @@ class SoundPop(QWidget):
             painter.drawText(
                 QRectF(cx - 80, cy + 22, 160, 16),
                 Qt.AlignCenter,
-                "arraste ou role para ajustar",
+                self.tr("drag_hint"),
             )
         else:
             title = "MATRIX" if self._theme_key == "matrix" else "SoundPop"
@@ -985,7 +1705,7 @@ class SoundPop(QWidget):
             painter.drawText(
                 QRectF(cx - 90, cy - 5, 180, 18),
                 Qt.AlignCenter,
-                "volume por aplicativo",
+                self.tr("volume_per_app"),
             )
 
             painter.setPen(color(self.theme["accent_text"]))
@@ -993,16 +1713,32 @@ class SoundPop(QWidget):
             painter.drawText(
                 QRectF(cx - 90, cy + 12, 180, 32),
                 Qt.AlignCenter,
-                "passe o mouse em um app\nrole ou arraste para ajustar",
+                self.tr("hover_hint"),
             )
+        painter.restore()
 
     def _paint_list_row(self, painter, index, item):
         entry = self.entries[index]
         anim = self._hover_anim.get(index, 0.0)
         hovered = anim > 0.02
         rect = item["rect"]
-        t = self._anim_time
+        t = 0.0 if self.config.get("reduce_motion", False) else self._anim_time
         level = 0.0 if entry.muted else entry.volume
+        solo = self.solo_process == entry.process_name.lower()
+
+        intro = self._intro_anim
+        painter.save()
+        if intro < 1.0:
+            delay = min(0.34, index * min(0.05, 0.34 / max(1, len(self.entries))))
+            local = max(0.0, min(1.0, (intro - delay) / 0.60))
+            pop = self._ease_out_back(local)
+            scale = max(0.001, 0.5 + 0.5 * pop)
+            rise = 10.0 * (1.0 - self._ease_out_cubic(local))
+            rcx, rcy = rect.center().x(), rect.center().y()
+            painter.setOpacity(painter.opacity() * min(1.0, local * 2.5))
+            painter.translate(rcx, rcy + rise)
+            painter.scale(scale, scale)
+            painter.translate(-rcx, -rcy)
 
         shadow = self._shadow_color(38 + 34 * anim)
         painter.setPen(Qt.NoPen)
@@ -1102,15 +1838,30 @@ class SoundPop(QWidget):
                 radius,
             )
 
-        painter.setPen(
-            color(self.theme["muted"] if entry.muted else self.theme["text_dark"])
-        )
         painter.setFont(self._font(8, bold=True))
-        status = "MUDO" if entry.muted else f"{int(round(entry.volume * 100))}%"
+        if solo:
+            status = self.tr("solo")
+            painter.setPen(color(self.theme["ring_fill"]))
+        elif entry.muted:
+            status = self.tr("muted")
+            painter.setPen(color(self.theme["muted"]))
+        else:
+            status = f"{int(round(entry.volume * 100))}%"
+            painter.setPen(color(self.theme["text_dark"]))
         painter.drawText(item["percent_rect"], Qt.AlignCenter, status)
+        painter.restore()
 
     def _paint_empty(self, painter):
         cx, cy = self.center.x(), self.center.y()
+        intro = self._intro_anim
+        painter.save()
+        if intro < 1.0:
+            local = max(0.0, min(1.0, intro / 0.65))
+            pop = max(0.001, self._ease_out_back(local))
+            painter.setOpacity(painter.opacity() * min(1.0, local * 2.5))
+            painter.translate(cx, cy)
+            painter.scale(pop, pop)
+            painter.translate(-cx, -cy)
         radius = 82.0
         self._paint_soft_shadow(painter, cx, cy, radius, offset=4.0, alpha=45)
         center_colors = self.theme["center"]
@@ -1125,8 +1876,9 @@ class SoundPop(QWidget):
         painter.drawText(
             QRectF(cx - 75, cy - 28, 150, 56),
             Qt.AlignCenter,
-            "Nenhum aplicativo\ncom audio ativo",
+            self.tr("empty"),
         )
+        painter.restore()
 
     def _paint_controls(self, painter):
         size = CONTROL_SIZE
@@ -1138,13 +1890,88 @@ class SoundPop(QWidget):
         gear_rect = QRectF(
             close_rect.left() - gap - size, margin, size, size
         )
-        self._control_rects = {"settings": gear_rect, "close": close_rect}
+        minimize_rect = QRectF(
+            gear_rect.left() - gap - size, margin, size, size
+        )
+        self._control_rects = {
+            "minimize": minimize_rect,
+            "settings": gear_rect,
+            "close": close_rect,
+        }
+
+        intro = self._intro_anim
+        painter.save()
+        if intro < 1.0:
+            fade = max(0.0, min(1.0, (intro - 0.42) / 0.35))
+            painter.setOpacity(painter.opacity() * fade)
+
+        label = self.default_output_name()
+        if len(label) > 24:
+            label = label[:23] + "..."
+        painter.setFont(self._font(7, bold=True))
+        text_width = painter.fontMetrics().horizontalAdvance(label)
+        pill_width = min(206.0, max(78.0, 42.0 + text_width + 10.0))
+        pill = QRectF(margin, margin, pill_width, OUTPUT_PILL_HEIGHT)
+        self._control_rects["output"] = pill
+        hovered = self._hover_control == "output"
+
+        bg = color(
+            self.theme["control_hover"] if hovered else self.theme["gear_bg"]
+        )
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(bg)
+        painter.drawRoundedRect(pill, pill.height() / 2.0, pill.height() / 2.0)
+        outline = color(self.theme["card_outline"])
+        outline.setAlpha(220 if hovered else 130)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(outline, 1.2))
+        painter.drawRoundedRect(pill, pill.height() / 2.0, pill.height() / 2.0)
+
+        fg = color(self.theme["gear_fg"])
+        cx = pill.left() + 14.0
+        cy = pill.center().y()
+        speaker = QPainterPath()
+        speaker.moveTo(cx - 5.0, cy - 2.5)
+        speaker.lineTo(cx - 2.0, cy - 2.5)
+        speaker.lineTo(cx + 1.5, cy - 5.5)
+        speaker.lineTo(cx + 1.5, cy + 5.5)
+        speaker.lineTo(cx - 2.0, cy + 2.5)
+        speaker.lineTo(cx - 5.0, cy + 2.5)
+        speaker.closeSubpath()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(fg)
+        painter.drawPath(speaker)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(fg, 1.3, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(
+            QRectF(cx + 1.0, cy - 4.0, 6.5, 8.0), -55 * 16, 110 * 16
+        )
+        painter.setPen(fg)
+        painter.setFont(self._font(7, bold=True))
+        painter.drawText(
+            QRectF(
+                pill.left() + 26.0,
+                pill.top(),
+                pill.width() - 31.0,
+                pill.height(),
+            ),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            label,
+        )
+
+        self._paint_control_button(
+            painter,
+            minimize_rect,
+            "minimize",
+            self._hover_control == "minimize",
+        )
         self._paint_control_button(
             painter, gear_rect, "settings", self._hover_control == "settings"
         )
         self._paint_control_button(
             painter, close_rect, "close", self._hover_control == "close"
         )
+        painter.restore()
 
     def _paint_control_button(self, painter, rect, kind, hovered):
         bg = color(
@@ -1168,6 +1995,10 @@ class SoundPop(QWidget):
             painter.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
             painter.drawLine(QPointF(cx - d, cy + d), QPointF(cx + d, cy - d))
             return
+        if kind == "minimize":
+            painter.setPen(pen)
+            painter.drawLine(QPointF(cx - 6.0, cy), QPointF(cx + 6.0, cy))
+            return
 
         offsets = (-5.0, 0.0, 5.0)
         knobs = (-3.5, 3.5, -1.0)
@@ -1179,208 +2010,18 @@ class SoundPop(QWidget):
             painter.setBrush(fg)
             painter.drawEllipse(QPointF(cx + knob, y), 2.3, 2.3)
 
-    def _draw_button(
-        self, painter, rect, text, active, action, font_size=8, symbol=False
-    ):
-        index = len(self._panel_buttons)
-        hovered = index == self._hover_panel
-        if active:
-            bg = color(self.theme["option_active_bg"])
-            fg = color(self.theme["option_active_fg"])
-        else:
-            bg = color(
-                self.theme["control_hover"]
-                if hovered
-                else self.theme["option_bg"]
-            )
-            fg = color(self.theme["option_fg"])
-
-        if active or hovered:
-            glow = QColor(bg)
-            glow.setAlpha(70)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(glow)
-            painter.drawRoundedRect(rect.adjusted(-2, -2, 2, 2), 12, 12)
-
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(bg)
-        painter.drawRoundedRect(rect, 10, 10)
-
-        outline = color(self.theme["card_outline"])
-        outline.setAlpha(230 if (active or hovered) else 120)
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(outline, 1.2))
-        painter.drawRoundedRect(rect, 10, 10)
-
-        painter.setPen(fg)
-        if symbol:
-            painter.setFont(ui_font(font_size, bold=True, families=SYMBOL_FONT_FAMILIES))
-        else:
-            painter.setFont(self._font(font_size, bold=True))
-        painter.drawText(rect, Qt.AlignCenter, text)
-        self._panel_buttons.append({"rect": QRectF(rect), "action": action})
-
-    def _draw_option_section(
-        self, painter, label, options, current, kind, y, left, usable,
-        cols, font_size=8,
-    ):
-        painter.setPen(color(self.theme["text_soft"]))
-        painter.setFont(self._font(8, bold=True))
-        painter.drawText(
-            QRectF(left, y, usable, 16.0),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            label,
-        )
-        y += 18.0
-        gap = 5.0 if cols >= 5 else 6.0
-        width = (usable - gap * (cols - 1)) / cols
-        for i, (value, text) in enumerate(options):
-            rect = QRectF(left + i * (width + gap), y, width, 28.0)
-            self._draw_button(
-                painter,
-                rect,
-                text,
-                active=(value == current),
-                action=(kind, value),
-                font_size=font_size,
-            )
-        return y + 28.0 + 12.0
-
-    def _draw_position_section(self, painter, current, y, left, usable):
-        painter.setPen(color(self.theme["text_soft"]))
-        painter.setFont(self._font(8, bold=True))
-        painter.drawText(
-            QRectF(left, y, usable, 16.0),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            "Posição",
-        )
-        y += 18.0
-        gap = 6.0
-        total_weight = sum(item[2] for item in PANEL_POSITIONS)
-        free = usable - gap * (len(PANEL_POSITIONS) - 1)
-        x = left
-        for value, text, weight, symbol in PANEL_POSITIONS:
-            width = free * weight / total_weight
-            rect = QRectF(x, y, width, 28.0)
-            self._draw_button(
-                painter,
-                rect,
-                text,
-                active=(value == current),
-                action=("position", value),
-                font_size=8 if not symbol else 11,
-                symbol=symbol,
-            )
-            x += width + gap
-        return y + 28.0 + 12.0
-
-    def _paint_settings(self, painter):
-        self._panel_buttons = []
-        panel = QRectF(self.rect()).adjusted(12.0, 12.0, -12.0, -12.0)
-
-        shadow = self._shadow_color(45)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(shadow)
-        painter.drawRoundedRect(panel.translated(0, 3.0), 20, 20)
-
-        panel_bg = color(self.theme["panel_bg"])
-        gradient = QLinearGradient(panel.left(), panel.top(), panel.left(), panel.bottom())
-        gradient.setColorAt(0.0, panel_bg)
-        darker = QColor(panel_bg)
-        darker.setAlpha(min(255, panel_bg.alpha() + 10))
-        gradient.setColorAt(1.0, darker)
-        painter.setPen(QPen(color(self.theme["panel_border"]), 1.6))
-        painter.setBrush(gradient)
-        painter.drawRoundedRect(panel, 20, 20)
-
-        left = panel.left() + 16.0
-        usable = panel.width() - 32.0
-
-        painter.setPen(color(self.theme["text_dark"]))
-        painter.setFont(self._font(15, bold=True))
-        title = "MATRIX // CONFIG" if self._theme_key == "matrix" else "Configurações"
-        painter.drawText(
-            QRectF(left, panel.top() + 12.0, usable, 28.0),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            title,
-        )
-
-        y = panel.top() + 50.0
-        theme_options = [
-            (key, PANEL_THEME_LABELS.get(key, key)) for key in THEME_ORDER
-        ]
-        y = self._draw_option_section(
-            painter,
-            "Tema",
-            theme_options,
-            self.config.get("theme"),
-            "theme",
-            y,
-            left,
-            usable,
-            cols=len(theme_options),
-            font_size=7,
-        )
-        layout_options = [
-            (key, PANEL_LAYOUT_LABELS[key]) for key in ("wheel", "grid", "list")
-        ]
-        y = self._draw_option_section(
-            painter,
-            "Layout",
-            layout_options,
-            self.config.get("layout"),
-            "layout",
-            y,
-            left,
-            usable,
-            cols=3,
-            font_size=8,
-        )
-        y = self._draw_position_section(
-            painter, self.config.get("position"), y, left, usable
-        )
-        size_options = [
-            (key, PANEL_SIZE_LABELS[key]) for key in ("small", "medium", "large")
-        ]
-        y = self._draw_option_section(
-            painter,
-            "Tamanho",
-            size_options,
-            self.config.get("size"),
-            "size",
-            y,
-            left,
-            usable,
-            cols=3,
-            font_size=8,
-        )
-
-        painter.setPen(color(self.theme["text_soft"]))
-        painter.setFont(self._font(6))
-        painter.drawText(
-            QRectF(left, y, usable, 14.0),
-            Qt.AlignCenter,
-            "Arraste o fundo para mover a janela",
-        )
-        back_rect = QRectF(left, y + 18.0, usable, 30.0)
-        self._draw_button(
-            painter,
-            back_rect,
-            "Voltar",
-            active=False,
-            action=("back", None),
-            font_size=8,
-        )
-
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setOpacity(0.35 + 0.65 * self._open_anim)
+        intro = self._intro_anim
+        base_opacity = 0.35 + 0.65 * self._open_anim
+        if intro < 1.0:
+            painter.setOpacity(base_opacity * min(1.0, intro * 2.2))
+        else:
+            painter.setOpacity(base_opacity)
         self._paint_window_background(painter)
 
         if self.show_settings:
-            self._paint_settings(painter)
-            self._paint_controls(painter)
             return
 
         if not self.entries:
@@ -1413,6 +2054,9 @@ class SoundPop(QWidget):
 
         self._paint_controls(painter)
 
+    def minimize_to_tray(self):
+        self.hide()
+
     # ------------------------------------------------------------ events
     def _start_window_drag(self, event):
         self._window_drag = True
@@ -1422,26 +2066,34 @@ class SoundPop(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.RightButton:
-            self.close()
+            if self.show_settings:
+                return
+            index = self.item_at(event.position())
+            if index >= 0:
+                self.toggle_solo(index)
+            else:
+                self.close()
             return
         if event.button() != Qt.LeftButton:
             return
 
         pos = event.position()
+        if self.show_settings:
+            self._start_window_drag(event)
+            return
+
         control = self._control_at(pos)
+        if control == "minimize":
+            self.minimize_to_tray()
+            return
         if control == "close":
             self.close()
             return
         if control == "settings":
-            self._set_show_settings(not self.show_settings)
+            self.open_settings_tab(0)
             return
-
-        if self.show_settings:
-            index = self._panel_button_at(pos)
-            if index >= 0:
-                self._handle_panel_action(self._panel_buttons[index]["action"])
-                return
-            self._start_window_drag(event)
+        if control == "output":
+            self.open_settings_tab(1)
             return
 
         index = self.item_at(pos)
@@ -1495,39 +2147,30 @@ class SoundPop(QWidget):
             self.update()
             return
 
-        control = self._control_at(pos)
         if self.show_settings:
-            panel_index = self._panel_button_at(pos)
-            if control != self._hover_control or panel_index != self._hover_panel:
-                self._hover_control = control
-                self._hover_panel = panel_index
-                self.setCursor(
-                    Qt.PointingHandCursor
-                    if (control is not None or panel_index >= 0)
-                    else Qt.ArrowCursor
-                )
+            if self._hover_control is not None:
+                self._hover_control = None
                 self.update()
             return
 
-        if control is not None:
-            if control != self._hover_control or self._hover_panel != -1:
-                self._hover_control = control
-                self._hover_panel = -1
-                self.setCursor(Qt.PointingHandCursor)
-                self.update()
-            return
-
-        if self._hover_control is not None:
-            self._hover_control = None
+        control = self._control_at(pos)
+        if control != self._hover_control:
+            self._hover_control = control
             self.update()
+        if control is not None:
+            self.setCursor(Qt.PointingHandCursor)
+            if self.hover_index != -1:
+                self.hover_index = -1
+                self.update()
+            return
 
         index = self.item_at(pos)
         if index != self.hover_index:
             self.hover_index = index
-            self.setCursor(
-                Qt.PointingHandCursor if index >= 0 else Qt.ArrowCursor
-            )
             self.update()
+        self.setCursor(
+            Qt.PointingHandCursor if index >= 0 else Qt.ArrowCursor
+        )
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -1568,7 +2211,6 @@ class SoundPop(QWidget):
         if not self._window_drag and self.drag_index < 0:
             self.hover_index = -1
             self._hover_control = None
-            self._hover_panel = -1
             self.setCursor(Qt.ArrowCursor)
             self.update()
         super().leaveEvent(event)
@@ -1584,36 +2226,292 @@ class SoundPop(QWidget):
 
 
 class MixerController:
-    def __init__(self):
+    def __init__(self, app, icon):
+        self.app = app
+        self.icon = icon
         self.window = None
+        self.config = Config()
+        self._commands = queue.Queue()
+        self._hotkeys = {}
+        self._latest_release = None
+        self._tr = make_tr(resolve_language(self.config.get("language", "auto")))
+
+        self._queue_timer = QTimer(app)
+        self._queue_timer.setInterval(50)
+        self._queue_timer.timeout.connect(self._poll_commands)
+        self._queue_timer.start()
+
+        self.tray = QSystemTrayIcon(icon, app)
+        self.tray_menu = QMenu()
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_tray_message_clicked)
+        self.tray.show()
+        self.refresh_tray_menu()
+
+    # ------------------------------------------------------------ tray
+    def _ensure_window(self):
+        if self.window is None:
+            self.window = SoundPop(self.config, controller=self)
+        return self.window
+
+    def refresh_tray_menu(self):
+        self._tr = make_tr(
+            resolve_language(self.config.get("language", "auto"))
+        )
+        self.tray_menu.clear()
+
+        open_action = self.tray_menu.addAction(self._tr("open_app"))
+        open_action.triggered.connect(lambda checked=False: self.show_window())
+        settings_action = self.tray_menu.addAction(self._tr("settings_menu"))
+        settings_action.triggered.connect(
+            lambda checked=False: self.open_settings(0)
+        )
+        self.tray_menu.addSeparator()
+
+        output_menu = self.tray_menu.addMenu(self._tr("audio_output"))
+        devices = list_output_devices()
+        if devices:
+            for device in devices:
+                label = device.name + (
+                    "  ✓" if device.is_default else ""
+                )
+                action = output_menu.addAction(label)
+                action.setCheckable(True)
+                action.setChecked(device.is_default)
+                action.triggered.connect(
+                    lambda checked=False, dev_id=device.id: self._switch_output(
+                        dev_id
+                    )
+                )
+        else:
+            empty = output_menu.addAction(self._tr("no_devices"))
+            empty.setEnabled(False)
+        output_menu.addSeparator()
+        cycle_action = output_menu.addAction(self._tr("switch_next"))
+        cycle_action.triggered.connect(lambda checked=False: self.cycle_output())
+        sound_action = output_menu.addAction(self._tr("windows_sound"))
+        sound_action.triggered.connect(
+            lambda checked=False: QDesktopServices.openUrl(
+                QUrl("ms-settings:sound")
+            )
+        )
+        self.tray_menu.addSeparator()
+
+        mute_label = (
+            self._tr("unmute_all")
+            if (self.window is not None and self.window.mute_all_active())
+            else self._tr("mute_all")
+        )
+        mute_action = self.tray_menu.addAction(mute_label)
+        mute_action.triggered.connect(
+            lambda checked=False: self.toggle_mute_all()
+        )
+        self.tray_menu.addSeparator()
+        quit_action = self.tray_menu.addAction(self._tr("quit"))
+        quit_action.triggered.connect(lambda checked=False: self.quit())
+        self.tray.setToolTip(
+            self._tr(
+                "tray_tooltip",
+                hotkey=display_hotkey(self.config.get("hotkey", "")),
+            )
+        )
+
+    def _switch_output(self, device_id):
+        window = self._ensure_window()
+        window.set_output_device(device_id)
+        self.refresh_tray_menu()
+
+    def cycle_output(self):
+        window = self._ensure_window()
+        window.cycle_output_device()
+        self.refresh_tray_menu()
+
+    def toggle_mute_all(self):
+        window = self._ensure_window()
+        window.refresh_entries(force=True)
+        window.toggle_mute_all()
+        self.refresh_tray_menu()
+
+    def _on_tray_activated(self, reason):
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.toggle()
+
+    def _on_tray_message_clicked(self):
+        release = self._latest_release
+        if release and release.get("available") and release.get("url"):
+            QDesktopServices.openUrl(QUrl(release["url"]))
+
+    # ------------------------------------------------------------ window ops
+    def show_window(self):
+        if self.window is not None and self.window.isVisible():
+            self.window.refresh_entries()
+            self.window.raise_()
+            self.window.activateWindow()
+            return
+        screen = QGuiApplication.screenAt(QCursor.pos())
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        window = self._ensure_window()
+        window.open_on_screen(screen)
 
     def toggle(self):
         if self.window is not None and self.window.isVisible():
             self.window.close()
             return
+        self.show_window()
 
-        screen = QGuiApplication.screenAt(QCursor.pos())
-        if screen is None:
-            screen = QGuiApplication.primaryScreen()
+    def open_settings(self, tab=0):
+        window = self._ensure_window()
+        if not window.isVisible():
+            self.show_window()
+        window.open_settings_tab(tab)
+        window.raise_()
+        window.activateWindow()
 
-        if self.window is None:
-            self.window = SoundPop()
-        self.window.open_on_screen(screen)
+    # ------------------------------------------------------------ hotkeys
+    def install_hotkey(self, kind, combo):
+        self.uninstall_hotkey(kind)
+        try:
+            import keyboard
+        except Exception as exc:
+            return False, str(exc)
+        if kind == "toggle":
+            callback = lambda: self._commands.put("toggle")
+        else:
+            callback = lambda: self._commands.put("cycle_output")
+        try:
+            handle = keyboard.add_hotkey(combo, callback)
+        except Exception as exc:
+            return False, str(exc)
+        self._hotkeys[kind] = handle
+        return True, ""
 
-    def open_settings(self):
-        if self.window is not None and self.window.isVisible():
-            self.window._set_show_settings(True)
-            self.window.raise_()
-            self.window.activateWindow()
+    def uninstall_hotkey(self, kind):
+        handle = self._hotkeys.pop(kind, None)
+        if handle is None:
             return
-        self.toggle()
-        if self.window is not None:
-            self.window._set_show_settings(True)
+        try:
+            import keyboard
+
+            keyboard.remove_hotkey(handle)
+        except Exception:
+            pass
+
+    def setup_hotkeys(self):
+        for kind, key in (("toggle", "hotkey"), ("output", "hotkey_output")):
+            combo = self.config.get(key, "")
+            ok, error = self.install_hotkey(kind, combo)
+            if not ok:
+                print(f"[aviso] atalho {combo}: {error}")
+
+    def _poll_commands(self):
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except queue.Empty:
+                break
+            if command == "toggle":
+                self.toggle()
+            elif command == "show":
+                self.show_window()
+            elif command == "settings":
+                self.open_settings(0)
+            elif command == "audio":
+                self.open_settings(1)
+            elif command == "cycle_output":
+                self.cycle_output()
+
+    # ------------------------------------------------------------ updates
+    def setup_updates(self):
+        self._updater = UpdateChecker(
+            REPO_OWNER, REPO_NAME, APP_VERSION, self.app
+        )
+        self._updater.finished.connect(self._on_update_result)
+        if self.config.get("check_updates", True):
+            QTimer.singleShot(2500, self._updater.check)
+
+    def _on_update_result(self, result):
+        self._latest_release = result
+        if result.get("available"):
+            self.tray.showMessage(
+                self._tr("update_available"),
+                self._tr(
+                    "update_available_body",
+                    version=result.get("latest", ""),
+                ),
+                QSystemTrayIcon.MessageIcon.Information,
+                9000,
+            )
+
+    def quit(self):
+        self.app.quit()
+
+    def shutdown(self):
+        self.uninstall_hotkey("toggle")
+        self.uninstall_hotkey("output")
+        self.tray.hide()
+
+
+def instance_server_name():
+    user = os.environ.get("USERNAME") or "user"
+    safe = "".join(
+        ch if (ch.isalnum() or ch in "._-") else "_" for ch in user
+    )
+    return f"SoundPop-{safe}"
+
+
+def send_to_running_instance(server_name, message):
+    socket = QLocalSocket()
+    socket.connectToServer(server_name)
+    if not socket.waitForConnected(250):
+        return False
+    if message:
+        socket.write(message.encode("utf-8"))
+        socket.flush()
+        socket.waitForBytesWritten(400)
+    socket.disconnectFromServer()
+    return True
+
+
+def _read_local_socket(server, command_queue):
+    while server.hasPendingConnections():
+        socket = server.nextPendingConnection()
+        if socket is None:
+            continue
+        buffer = {"data": b""}
+
+        def on_ready(sock=socket, buf=buffer):
+            try:
+                if sock.bytesAvailable():
+                    buf["data"] += bytes(sock.readAll())
+            except RuntimeError:
+                pass
+
+        def on_closed(sock=socket, buf=buffer):
+            try:
+                if sock.bytesAvailable():
+                    buf["data"] += bytes(sock.readAll())
+            except RuntimeError:
+                pass
+            command = buf["data"].decode("utf-8", "ignore").strip().lower()
+            if command and command != "noop":
+                command_queue.put(command)
+            sock.deleteLater()
+
+        socket.readyRead.connect(on_ready)
+        socket.disconnected.connect(on_closed)
+        if socket.bytesAvailable():
+            on_ready()
 
 
 def main():
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    args = [arg.lower() for arg in sys.argv[1:]]
 
     icon_path = resource_path(os.path.join("assets", "icon.ico"))
     if os.path.exists(icon_path):
@@ -1622,62 +2520,44 @@ def main():
         app_icon = app.style().standardIcon(QStyle.SP_MediaVolume)
     app.setWindowIcon(app_icon)
 
-    controller = MixerController()
-    trigger = threading.Event()
+    server_name = instance_server_name()
+    if "--minimized" in args:
+        second_message = "noop"
+    elif "--settings" in args:
+        second_message = "settings"
+    elif "--toggle" in args:
+        second_message = "toggle"
+    else:
+        second_message = "show"
+    if send_to_running_instance(server_name, second_message):
+        return
 
-    def request_toggle():
-        trigger.set()
+    controller = MixerController(app, app_icon)
+    server = QLocalServer(app)
+    QLocalServer.removeServer(server_name)
+    server.listen(server_name)
+    server.newConnection.connect(
+        lambda: _read_local_socket(server, controller._commands)
+    )
+    app.aboutToQuit.connect(controller.shutdown)
 
-    hotkey_ok = False
-    try:
-        import keyboard
+    controller.setup_hotkeys()
+    controller.setup_updates()
 
-        keyboard.add_hotkey(HOTKEY, request_toggle)
-        hotkey_ok = True
-    except Exception as exc:
-        print(f"[aviso] atalho global indisponivel: {exc}")
+    minimized = "--minimized" in args
+    if "--settings" in args:
+        controller.open_settings(0)
+    elif "--show" in args or not minimized:
+        controller.show_window()
 
-    timer = QTimer()
-    timer.setInterval(50)
-
-    def poll_trigger():
-        if trigger.is_set():
-            trigger.clear()
-            controller.toggle()
-
-    timer.timeout.connect(poll_trigger)
-    timer.start()
-
-    tray = QSystemTrayIcon(app_icon, app)
-    tray.setToolTip("SoundPop - Ctrl+Alt+M")
-
-    menu = QMenu()
-    open_action = menu.addAction("Abrir SoundPop")
-    open_action.triggered.connect(controller.toggle)
-    settings_action = menu.addAction("Configurações")
-    settings_action.triggered.connect(controller.open_settings)
-    menu.addSeparator()
-    quit_action = menu.addAction("Sair")
-    quit_action.triggered.connect(app.quit)
-    tray.setContextMenu(menu)
-
-    def on_tray_activated(reason):
-        if reason == QSystemTrayIcon.Trigger:
-            controller.toggle()
-
-    tray.activated.connect(on_tray_activated)
-    tray.show()
-
-    if "--show" in sys.argv or not hotkey_ok:
-        controller.toggle()
-    if "--settings" in sys.argv:
-        controller.open_settings()
-
-    print("SoundPop ativo.")
-    if hotkey_ok:
-        print("Atalho: Ctrl+Alt+M")
-    print("Saia pelo icone na bandeja ou com Ctrl+C neste terminal.")
-
+    print(controller._tr("active_msg"))
+    print(
+        controller._tr(
+            "hotkey_line",
+            hotkey=display_hotkey(controller.config.get("hotkey", "")),
+        )
+    )
+    print(controller._tr("quit_hint"))
     sys.exit(app.exec())
 
 

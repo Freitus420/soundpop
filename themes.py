@@ -14,7 +14,7 @@ def color(spec):
     return result
 
 
-THEME_ORDER = ["wii", "dark", "neon", "classic", "sakura", "matrix"]
+THEME_ORDER = ["wii", "minimal", "dark", "neon", "classic", "sakura", "matrix"]
 
 THEMES = {
     "wii": {
@@ -54,6 +54,44 @@ THEMES = {
         "option_active_bg": "#00a8e8",
         "option_active_fg": "#ffffff",
         "option_fg": "#12557d",
+    },
+    "minimal": {
+        "label": "Minimalista",
+        "bg": ("#fafafa", "#f1f1f1", "#e4e4e7"),
+        "waves": (
+            (0.72, "#ffffff", 95),
+            (0.84, "#ffffff", 115),
+            (0.94, "#d4d4d8", 70),
+        ),
+        "bubble": ("#ffffff", 95),
+        "card": ("#ffffff", "#fafafa", "#eeeeee"),
+        "card_border": ("#ffffff", 245),
+        "card_outline": ("#d4d4d8", 205),
+        "ring_track": ("#e4e4e7", 225),
+        "ring_fill": "#18181b",
+        "ring_hover": "#3f3f46",
+        "center": ("#ffffff", "#f4f4f5"),
+        "center_border": ("#ffffff", 240),
+        "center_outline": ("#d4d4d8", 195),
+        "text": "#27272a",
+        "text_dark": "#09090b",
+        "text_soft": "#71717a",
+        "accent": "#18181b",
+        "accent_text": "#18181b",
+        "muted": "#dc2626",
+        "bar_track": ("#e4e4e7", 225),
+        "shadow": ("#27272a", 28),
+        "window_border": ("#ffffff", 235),
+        "disc": ("#ffffff", 95),
+        "gear_bg": ("#ffffff", 230),
+        "gear_fg": "#27272a",
+        "control_hover": ("#f4f4f5", 250),
+        "panel_bg": ("#ffffff", 245),
+        "panel_border": ("#d4d4d8", 205),
+        "option_bg": ("#f4f4f5", 235),
+        "option_active_bg": "#18181b",
+        "option_active_fg": "#ffffff",
+        "option_fg": "#27272a",
     },
     "dark": {
         "label": "Noite",

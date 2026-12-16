@@ -4,6 +4,7 @@ from PySide6.QtCore import QFileInfo
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QFileIconProvider
 
+from pycaw.constants import AudioDeviceState, ERole
 from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
 
 _icon_provider = None
@@ -48,22 +49,28 @@ class AppEntry:
         self.level = 0.0
 
     def set_volume(self, value):
-        self.volume = max(0.0, min(1.0, value))
-        self.muted = False
+        self.apply_state(value, False)
+
+    def apply_state(self, volume, muted):
+        self.volume = max(0.0, min(1.0, float(volume)))
+        self.muted = bool(muted)
         for simple in self.volumes:
             try:
                 simple.SetMasterVolume(self.volume, None)
-                simple.SetMute(False, None)
+                simple.SetMute(self.muted, None)
             except Exception:
                 pass
 
-    def toggle_mute(self):
-        self.muted = not self.muted
+    def set_muted(self, muted):
+        self.muted = bool(muted)
         for simple in self.volumes:
             try:
                 simple.SetMute(self.muted, None)
             except Exception:
                 pass
+
+    def toggle_mute(self):
+        self.set_muted(not self.muted)
 
     def read_peak(self):
         if self.muted:
@@ -132,3 +139,74 @@ def collect_entries():
             grouped[key].meters.append(meter)
 
     return sorted(grouped.values(), key=lambda entry: entry.name.lower())
+
+
+class OutputDevice:
+    def __init__(self, device_id, name, is_default=False):
+        self.id = device_id
+        self.name = name
+        self.is_default = is_default
+
+    @property
+    def short_name(self):
+        name = self.name.strip()
+        if len(name) > 26:
+            name = name[:25] + "..."
+        return name
+
+
+def _is_output_device(device):
+    try:
+        return AudioUtilities.GetEndpointDataFlow(device.id) == "eRender"
+    except Exception:
+        return str(device.id).startswith("{0.0.0.")
+
+
+def current_default_output_id():
+    try:
+        speakers = AudioUtilities.GetSpeakers()
+        return getattr(speakers, "id", None)
+    except Exception:
+        return None
+
+
+def list_output_devices():
+    """Lista as saidas de audio ativas (render) do Windows."""
+    try:
+        devices = AudioUtilities.GetAllDevices()
+    except Exception:
+        return []
+    default_id = current_default_output_id()
+    result = []
+    seen = set()
+    for device in devices:
+        try:
+            if device.state != AudioDeviceState.Active:
+                continue
+            if not _is_output_device(device):
+                continue
+            if device.id in seen:
+                continue
+            seen.add(device.id)
+            name = str(device.FriendlyName or "Audio output").strip()
+            result.append(OutputDevice(device.id, name, device.id == default_id))
+        except Exception:
+            continue
+    result.sort(key=lambda item: (not item.is_default, item.name.lower()))
+    return result
+
+
+def set_default_output(device_id):
+    """Define a saida padrao para console, multimidia e comunicacao."""
+    try:
+        AudioUtilities.SetDefaultDevice(
+            device_id,
+            roles=[
+                ERole.eConsole,
+                ERole.eMultimedia,
+                ERole.eCommunications,
+            ],
+        )
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
