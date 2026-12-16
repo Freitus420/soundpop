@@ -1,7 +1,11 @@
 # SoundPop
 
-Mixer de volume por aplicativo para Windows com visual dinâmico, temas, layouts
-e efeito de onda de áudio em tempo real.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Freitus420/soundpop)](https://github.com/Freitus420/soundpop/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requisitos-executar-pelo-código)
+
+**Projeto open source (MIT)** — mixer de volume por aplicativo para Windows com
+visual dinâmico, temas, layouts e efeito de onda de áudio em tempo real.
 
 ![SoundPop](docs/screenshots/soundpop.png)
 
