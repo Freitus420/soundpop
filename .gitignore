@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.spec
+.venv/
+venv/
+
+# Build
+build/
+dist/
+*.log
+
+# Previews gerados localmente (os oficiais ficam em docs/screenshots)
+preview_*.png
+run_out.txt
+run_err.txt
+winget_install.log
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,134 @@
+"""Leitura de sessoes de audio e nivel (pico) em tempo real."""
+
+from PySide6.QtCore import QFileInfo
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QFileIconProvider
+
+from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+
+_icon_provider = None
+_icon_cache = {}
+
+
+def icon_for_exe(exe_path):
+    if not exe_path:
+        return QIcon()
+    global _icon_provider
+    if _icon_provider is None:
+        _icon_provider = QFileIconProvider()
+    key = exe_path.lower()
+    if key in _icon_cache:
+        return _icon_cache[key]
+    icon = _icon_provider.icon(QFileInfo(exe_path))
+    _icon_cache[key] = icon
+    return icon
+
+
+class AppEntry:
+    """Um aplicativo, suas sessoes de audio e o nivel atual."""
+
+    def __init__(
+        self,
+        name,
+        process_name,
+        icon,
+        volumes,
+        meters,
+        volume,
+        muted,
+    ):
+        self.name = name
+        self.process_name = process_name
+        self.icon = icon
+        self.volumes = volumes
+        self.meters = meters
+        self.volume = volume
+        self.muted = muted
+        self.peak = 0.0
+        self.level = 0.0
+
+    def set_volume(self, value):
+        self.volume = max(0.0, min(1.0, value))
+        self.muted = False
+        for simple in self.volumes:
+            try:
+                simple.SetMasterVolume(self.volume, None)
+                simple.SetMute(False, None)
+            except Exception:
+                pass
+
+    def toggle_mute(self):
+        self.muted = not self.muted
+        for simple in self.volumes:
+            try:
+                simple.SetMute(self.muted, None)
+            except Exception:
+                pass
+
+    def read_peak(self):
+        if self.muted:
+            return 0.0
+        peak = 0.0
+        for meter in self.meters:
+            try:
+                value = meter.GetPeakValue()
+            except Exception:
+                continue
+            if value > peak:
+                peak = value
+        return max(0.0, min(1.0, peak))
+
+    def update_level(self):
+        raw = self.read_peak()
+        self.peak = raw
+        if raw >= self.level:
+            self.level = raw
+        else:
+            self.level *= 0.82
+            if self.level < 0.003:
+                self.level = 0.0
+
+
+def collect_entries():
+    """Le as sessoes ativas, agrupa por processo e cria os medidores."""
+    try:
+        sessions = AudioUtilities.GetAllSessions()
+    except Exception:
+        return []
+
+    grouped = {}
+    for session in sessions:
+        process = session.Process
+        if not process:
+            continue
+        try:
+            process_name = process.name()
+            exe_path = process.exe()
+            simple = session.SimpleAudioVolume
+            volume = simple.GetMasterVolume()
+            muted = simple.GetMute()
+        except Exception:
+            continue
+
+        meter = None
+        try:
+            meter = session._ctl.QueryInterface(IAudioMeterInformation)
+        except Exception:
+            meter = None
+
+        key = process_name.lower()
+        if key not in grouped:
+            grouped[key] = AppEntry(
+                name=process_name.rsplit(".", 1)[0],
+                process_name=process_name,
+                icon=icon_for_exe(exe_path),
+                volumes=[],
+                meters=[],
+                volume=volume,
+                muted=muted,
+            )
+        grouped[key].volumes.append(simple)
+        if meter is not None:
+            grouped[key].meters.append(meter)
+
+    return sorted(grouped.values(), key=lambda entry: entry.name.lower())
