@@ -1,5 +1,5 @@
 ﻿#define MyAppName "SoundPop"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "SoundPop"
 #define MyAppExeName "SoundPop.exe"
 
@@ -45,6 +45,24 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameter
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Abrir {#MyAppName} agora"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; Flags: nowait; Check: AutoUpdateTray
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: AutoUpdateShow
+
+[Code]
+function AutoUpdateMode(): String;
+begin
+  Result := ExpandConstant('{param:AUTOUPDATE|}');
+end;
+
+function AutoUpdateTray(): Boolean;
+begin
+  Result := CompareText(AutoUpdateMode(), 'tray') = 0;
+end;
+
+function AutoUpdateShow(): Boolean;
+begin
+  Result := CompareText(AutoUpdateMode(), 'show') = 0;
+end;
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C taskkill /IM {#MyAppExeName} /F >nul 2>&1"; Flags: runhidden; RunOnceId: "KillApp"

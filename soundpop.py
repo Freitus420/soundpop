@@ -3,6 +3,7 @@
 import math
 import os
 import queue
+import subprocess
 import sys
 import threading
 
@@ -36,17 +37,20 @@ from mixer_audio import (
     AppEntry,
     collect_entries,
     current_default_output_id,
+    get_master_state,
     list_output_devices,
     set_default_output,
+    set_master_muted as apply_master_muted,
+    set_master_volume as apply_master_volume,
 )
 from mixer_config import Config
 from settings_panel import REPO_NAME, REPO_OWNER, SettingsOverlay
 from startup import is_enabled as autostart_is_enabled
 from startup import set_enabled as autostart_set_enabled
 from themes import THEME_ORDER, THEMES, color
-from updater import UpdateChecker
+from updater import UpdateChecker, UpdateDownloader
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 SETTINGS_MIN_W = 470
 SETTINGS_MIN_H = 590
@@ -180,6 +184,15 @@ class SoundPop(QWidget):
         self.solo_process = None
         self._solo_backup = {}
 
+        self.master_volume = 1.0
+        self.master_muted = False
+        self.master_hover = False
+        self.master_drag = False
+        self.master_dragged = False
+        self.master_drag_start_y = 0.0
+        self.master_drag_start_volume = 1.0
+        self._master_hover_anim = 0.0
+
         self.center = QPointF(0, 0)
         self.show_settings = False
         self._control_rects = {}
@@ -216,6 +229,7 @@ class SoundPop(QWidget):
         self.overlay = SettingsOverlay(self)
         self.overlay.hide()
         self.refresh_devices()
+        self.refresh_master_state()
         self.set_opacity(self.config.get("opacity", 1.0), save=False)
 
     # ------------------------------------------------------------ config
@@ -255,8 +269,13 @@ class SoundPop(QWidget):
         self._hover_anim = {}
         self.hover_index = -1
         self.drag_index = -1
+        self.master_hover = False
+        self.master_drag = False
+        self.master_dragged = False
+        self._master_hover_anim = 0.0
         self.refresh_entries(force=True)
         self.refresh_devices()
+        self.refresh_master_state()
         self._apply_theme()
         self._resize_and_position()
         self.setCursor(Qt.ArrowCursor)
@@ -308,6 +327,17 @@ class SoundPop(QWidget):
                 else:
                     animating = True
             self._hover_anim[i] = nxt
+        master_target = 1.0 if (self.master_hover or self.master_drag) else 0.0
+        if reduce_motion:
+            self._master_hover_anim = master_target
+        else:
+            current_master = self._master_hover_anim
+            nxt_master = current_master + (master_target - current_master) * 0.25
+            if abs(nxt_master - master_target) < 0.01:
+                nxt_master = master_target
+            else:
+                animating = True
+            self._master_hover_anim = nxt_master
         if self.show_settings:
             return
         active = (
@@ -350,6 +380,7 @@ class SoundPop(QWidget):
         ):
             return
         self.refresh_entries()
+        self.refresh_master_state()
         before = self._devices_signature
         self.refresh_devices()
         if before != self._devices_signature and self.controller is not None:
@@ -479,6 +510,75 @@ class SoundPop(QWidget):
             self.entries[index].set_volume(1.0)
             self.update()
 
+    # ------------------------------------------------------------ master
+    def refresh_master_state(self):
+        try:
+            state = get_master_state()
+        except Exception:
+            state = None
+        if state is not None:
+            self.master_volume, self.master_muted = state
+        return self.master_volume, self.master_muted
+
+    def change_master_volume(self, value):
+        try:
+            value = max(0.0, min(1.0, float(value)))
+        except (TypeError, ValueError):
+            return False, "invalid volume"
+        self.master_volume = value
+        ok, error = apply_master_volume(value)
+        if not ok:
+            self.refresh_master_state()
+        self.update()
+        return ok, error
+
+    def change_master_muted(self, muted):
+        muted = bool(muted)
+        self.master_muted = muted
+        ok, error = apply_master_muted(muted)
+        if not ok:
+            self.refresh_master_state()
+        self.update()
+        return ok, error
+
+    def toggle_master_mute(self):
+        return self.change_master_muted(not self.master_muted)
+
+    def _master_radius(self):
+        positions = self._wheel_positions()
+        if positions:
+            cx, cy = self.center.x(), self.center.y()
+            ring_radius = math.hypot(positions[0][0] - cx, positions[0][1] - cy)
+            card_radius = positions[0][2]
+            if card_radius >= 40.0:
+                label_extent = 37.0
+            elif card_radius >= 30.0:
+                label_extent = 33.0
+            else:
+                label_extent = 32.0
+            scale = min(self.width(), self.height()) / 440.0
+            radius = (
+                ring_radius
+                - card_radius
+                - label_extent
+                - 4.0 * scale
+            )
+            return max(46.0 * scale, min(80.0, radius))
+        return 78.0
+
+    def master_at(self, pos):
+        if self.show_settings:
+            return False
+        if self.config.get("layout", "wheel") != "wheel":
+            return False
+        if not self.entries:
+            return False
+        radius = self._master_radius() + 2.0
+        return (
+            math.hypot(pos.x() - self.center.x(), pos.y() - self.center.y())
+            <= radius
+        )
+
     # ------------------------------------------------------------ devices
     def refresh_devices(self):
         devices = list_output_devices()
@@ -499,6 +599,7 @@ class SoundPop(QWidget):
         ok, error = set_default_output(device_id)
         if ok:
             self.refresh_devices()
+            self.refresh_master_state()
             if self.controller is not None:
                 self.controller.refresh_tray_menu()
         return ok, error
@@ -750,6 +851,13 @@ class SoundPop(QWidget):
         self.config.set("start_minimized", bool(enabled))
         self.config.save()
 
+    def set_auto_update(self, enabled):
+        enabled = bool(enabled)
+        self.config.set("auto_update", enabled)
+        self.config.save()
+        if enabled and self.controller is not None:
+            self.controller.try_auto_update()
+
     def set_language(self, value):
         if value not in ("auto", "pt", "en"):
             return
@@ -871,6 +979,7 @@ class SoundPop(QWidget):
             ok, _error = set_default_output(device)
             if ok:
                 self.refresh_devices()
+                self.refresh_master_state()
                 if self.controller is not None:
                     self.controller.refresh_tray_menu()
         self.update()
@@ -913,6 +1022,8 @@ QLabel[role="title"] { color: @text_dark@; font-size: 19px; font-weight: 700; }
 QLabel[role="hint"] { color: @text_soft@; font-size: 11px; font-weight: 500; }
 QLabel[role="section"] { color: @text_dark@; font-size: 13px; font-weight: 700; padding-top: 2px; }
 QLabel[role="value"] { color: @text_soft@; font-size: 11px; font-weight: 700; }
+QLabel[role="metric"] { color: @text_dark@; font-size: 20px; font-weight: 700; }
+QLabel[role="metric"][muted="true"] { color: @muted@; }
 QLabel[role="normal"] { color: @text@; font-size: 12px; font-weight: 600; }
 QPushButton {
     background-color: @option_bg@;
@@ -1047,9 +1158,10 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
         if count == 0:
             return []
         short_side = min(self.width(), self.height())
-        ring_radius = short_side * 0.30
+        scale = short_side / 440.0
+        ring_radius = 140.0 * scale
         max_card = (2.0 * math.pi * ring_radius / count) * 0.34
-        card_radius = max(22.0, min(46.0, max_card))
+        card_radius = max(20.0 * scale, min(36.0 * scale, max_card))
         positions = []
         for index in range(count):
             angle = math.radians(index * 360.0 / count)
@@ -1530,15 +1642,33 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             name_gap, status_gap = 4.0, 18.0
 
         if label_width is None:
-            label_width = min(130.0, max(84.0, radius * 3.2))
+            chord = radius * 3.2
+            positions = self._wheel_positions()
+            if len(positions) > 1:
+                chord = math.hypot(
+                    positions[1][0] - positions[0][0],
+                    positions[1][1] - positions[0][1],
+                )
+            label_width = min(130.0, max(76.0, chord * 0.92))
         max_chars = max(7, min(14, int(radius / 3.3)))
         label = entry.name
         if len(label) > max_chars:
             label = label[: max_chars - 1] + "..."
 
-        painter.setPen(
-            color(self.theme["text_dark"] if hovered else self.theme["text"])
+        crowded_wheel = (
+            self.config.get("layout", "wheel") == "wheel"
+            and len(self.entries) >= 7
         )
+        solo = self.solo_process == entry.process_name.lower()
+        if crowded_wheel and solo:
+            label_color = color(self.theme["ring_fill"])
+        elif crowded_wheel and entry.muted:
+            label_color = color(self.theme["muted"])
+        else:
+            label_color = color(
+                self.theme["text_dark"] if hovered else self.theme["text"]
+            )
+        painter.setPen(label_color)
         painter.setFont(self._font(label_size, bold=True))
         painter.drawText(
             QRectF(
@@ -1551,7 +1681,10 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             label,
         )
 
-        solo = self.solo_process == entry.process_name.lower()
+        if crowded_wheel:
+            painter.restore()
+            return
+
         if solo:
             status = self.tr("solo")
         elif entry.muted:
@@ -1592,129 +1725,393 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             painter.translate(cx, cy)
             painter.scale(pop, pop)
             painter.translate(-cx, -cy)
-        positions = self._wheel_positions()
-        if positions:
-            ring_radius = math.hypot(positions[0][0] - cx, positions[0][1] - cy)
-            card_radius = positions[0][2]
-            radius = max(54.0, min(80.0, ring_radius - card_radius - 12.0))
-        else:
-            radius = 78.0
-
-        self._paint_soft_shadow(painter, cx, cy, radius, offset=5.0, alpha=55)
-        center_colors = self.theme["center"]
-        gradient = QRadialGradient(cx, cy - radius * 0.35, radius * 1.25)
-        gradient.setColorAt(0.0, color(center_colors[0]))
-        gradient.setColorAt(1.0, color(center_colors[1]))
-        painter.setPen(QPen(color(self.theme["center_border"]), 2.0))
-        painter.setBrush(gradient)
-        painter.drawEllipse(QPointF(cx, cy), radius, radius)
-
-        gloss = QRadialGradient(
-            cx - radius * 0.35, cy - radius * 0.45, radius
-        )
-        gloss.setColorAt(0.0, QColor(255, 255, 255, 75))
-        gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(gloss)
-        painter.drawEllipse(QPointF(cx, cy), radius, radius)
-
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(color(self.theme["center_outline"]), 1.5))
-        painter.drawEllipse(QPointF(cx, cy), radius, radius)
-
+        radius = self._master_radius()
         active_index = (
             self.drag_index if self.drag_index >= 0 else self.hover_index
         )
         if 0 <= active_index < len(self.entries):
-            entry = self.entries[active_index]
-            level = 0.0 if entry.muted else entry.volume
-
-            painter.setPen(color(self.theme["text_dark"]))
-            painter.setFont(self._font(9, bold=True))
-            painter.drawText(
-                QRectF(cx - 75, cy - 52, 150, 18),
-                Qt.AlignCenter,
-                entry.name,
-            )
-
-            painter.setPen(color(self.theme["accent_text"]))
-            painter.setFont(self._font(22, bold=True))
-            if self.solo_process == entry.process_name.lower():
-                text = self.tr("solo")
-            elif entry.muted:
-                text = self.tr("muted_title")
-            else:
-                text = f"{int(round(entry.volume * 100))}%"
-            painter.drawText(
-                QRectF(cx - 85, cy - 32, 170, 38),
-                Qt.AlignCenter,
-                text,
-            )
-
-            bar_width, bar_height = 100.0, 7.0
-            bar_x = cx - bar_width / 2.0
-            bar_y = cy + 10.0
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(color(self.theme["bar_track"]))
-            painter.drawRoundedRect(
-                QRectF(bar_x, bar_y, bar_width, bar_height),
-                bar_height / 2.0,
-                bar_height / 2.0,
-            )
-            if level > 0.0:
-                fill = color(self.theme["ring_fill"])
-                halo = QColor(fill)
-                halo.setAlpha(55)
-                painter.setBrush(halo)
-                painter.drawRoundedRect(
-                    QRectF(
-                        bar_x - 1.5,
-                        bar_y - 1.5,
-                        bar_width * level + 3.0,
-                        bar_height + 3.0,
-                    ),
-                    (bar_height + 3.0) / 2.0,
-                    (bar_height + 3.0) / 2.0,
-                )
-                painter.setBrush(fill)
-                painter.drawRoundedRect(
-                    QRectF(bar_x, bar_y, bar_width * level, bar_height),
-                    bar_height / 2.0,
-                    bar_height / 2.0,
-                )
-
-            painter.setPen(color(self.theme["text_soft"]))
-            painter.setFont(self._font(6))
-            painter.drawText(
-                QRectF(cx - 80, cy + 22, 160, 16),
-                Qt.AlignCenter,
-                self.tr("drag_hint"),
+            self._paint_center_app(
+                painter,
+                cx,
+                cy,
+                radius,
+                self.entries[active_index],
+                active_index,
             )
         else:
-            title = "MATRIX" if self._theme_key == "matrix" else "SoundPop"
-            painter.setPen(color(self.theme["text"]))
-            painter.setFont(self._font(15 if title == "SoundPop" else 17, bold=True))
-            painter.drawText(
-                QRectF(cx - 80, cy - 34, 160, 28),
-                Qt.AlignCenter,
-                title,
+            self._paint_master_dial(painter, cx, cy, radius)
+        painter.restore()
+
+    def _paint_center_app(self, painter, cx, cy, radius, entry, index):
+        s = max(0.70, min(1.08, radius / 74.0))
+        level = 0.0 if entry.muted else entry.volume
+        anim = max(0.0, min(1.0, self._hover_anim.get(index, 0.0)))
+        active = anim > 0.02
+        if entry.muted:
+            accent = color(self.theme["muted"])
+        else:
+            accent = color(
+                self.theme["ring_hover"] if active else self.theme["ring_fill"]
+            )
+        self._paint_center_hub(
+            painter,
+            cx,
+            cy,
+            radius,
+            level,
+            accent,
+            active=active,
+            anim=anim,
+            glow=False,
+        )
+
+        painter.setPen(color(self.theme["text_dark"]))
+        painter.setFont(self._font(max(6, int(round(9 * s))), bold=True))
+        painter.drawText(
+            QRectF(cx - 75 * s, cy - 52 * s, 150 * s, 18 * s),
+            Qt.AlignCenter,
+            entry.name,
+        )
+
+        solo = self.solo_process == entry.process_name.lower()
+        if solo:
+            text_color = color(self.theme["ring_fill"])
+        elif entry.muted:
+            text_color = color(self.theme["muted"])
+        else:
+            text_color = color(self.theme["accent_text"])
+        painter.setPen(text_color)
+        painter.setFont(self._font(max(11, int(round(22 * s))), bold=True))
+        if solo:
+            text = self.tr("solo")
+        elif entry.muted:
+            text = self.tr("muted_title")
+        else:
+            text = f"{int(round(entry.volume * 100))}%"
+        painter.drawText(
+            QRectF(cx - 85 * s, cy - 32 * s, 170 * s, 38 * s),
+            Qt.AlignCenter,
+            text,
+        )
+
+        bar_width, bar_height = 100.0 * s, 7.0 * s
+        bar_x = cx - bar_width / 2.0
+        bar_y = cy + 10.0 * s
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color(self.theme["bar_track"]))
+        painter.drawRoundedRect(
+            QRectF(bar_x, bar_y, bar_width, bar_height),
+            bar_height / 2.0,
+            bar_height / 2.0,
+        )
+        if level > 0.0:
+            fill = color(self.theme["ring_fill"])
+            halo = QColor(fill)
+            halo.setAlpha(55)
+            painter.setBrush(halo)
+            painter.drawRoundedRect(
+                QRectF(
+                    bar_x - 1.5,
+                    bar_y - 1.5,
+                    bar_width * level + 3.0,
+                    bar_height + 3.0,
+                ),
+                (bar_height + 3.0) / 2.0,
+                (bar_height + 3.0) / 2.0,
+            )
+            painter.setBrush(fill)
+            painter.drawRoundedRect(
+                QRectF(bar_x, bar_y, bar_width * level, bar_height),
+                bar_height / 2.0,
+                bar_height / 2.0,
             )
 
-            painter.setPen(color(self.theme["text_soft"]))
-            painter.setFont(self._font(7))
-            painter.drawText(
-                QRectF(cx - 90, cy - 5, 180, 18),
-                Qt.AlignCenter,
-                self.tr("volume_per_app"),
-            )
+        painter.setPen(color(self.theme["text_soft"]))
+        painter.setFont(self._font(max(5, int(round(6 * s)))))
+        painter.drawText(
+            QRectF(cx - 80 * s, cy + 22 * s, 160 * s, 16 * s),
+            Qt.AlignCenter,
+            self.tr("drag_hint"),
+        )
 
-            painter.setPen(color(self.theme["accent_text"]))
-            painter.setFont(self._font(6))
-            painter.drawText(
-                QRectF(cx - 90, cy + 12, 180, 32),
-                Qt.AlignCenter,
-                self.tr("hover_hint"),
+    def _paint_center_hub(
+        self,
+        painter,
+        cx,
+        cy,
+        radius,
+        level,
+        accent,
+        active=False,
+        anim=0.0,
+        glow=True,
+    ):
+        if active and glow:
+            glow_radius = radius * (1.24 + 0.05 * anim)
+            glow_gradient = QRadialGradient(cx, cy, glow_radius)
+            inner = QColor(accent)
+            inner.setAlpha(int(65 + 35 * anim))
+            outer = QColor(accent)
+            outer.setAlpha(0)
+            glow_gradient.setColorAt(0.62, inner)
+            glow_gradient.setColorAt(1.0, outer)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(glow_gradient)
+            painter.drawEllipse(QPointF(cx, cy), glow_radius, glow_radius)
+
+        self._paint_soft_shadow(
+            painter,
+            cx,
+            cy,
+            radius,
+            offset=5.0 + 2.0 * anim,
+            alpha=int(55 + 20 * anim),
+        )
+
+        hub_radius = radius * (1.0 + 0.012 * anim)
+        center_colors = self.theme["center"]
+        body = QRadialGradient(
+            cx - hub_radius * 0.28,
+            cy - hub_radius * 0.36,
+            hub_radius * 1.45,
+        )
+        body.setColorAt(0.0, color(center_colors[0]))
+        body.setColorAt(1.0, color(center_colors[1]))
+        painter.setPen(QPen(color(self.theme["center_border"]), 2.0))
+        painter.setBrush(body)
+        painter.drawEllipse(QPointF(cx, cy), hub_radius, hub_radius)
+
+        gloss = QRadialGradient(
+            cx - hub_radius * 0.34,
+            cy - hub_radius * 0.44,
+            hub_radius * 1.05,
+        )
+        gloss.setColorAt(0.0, QColor(255, 255, 255, int(82 + 20 * anim)))
+        gloss.setColorAt(0.55, QColor(255, 255, 255, 18))
+        gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(gloss)
+        painter.drawEllipse(QPointF(cx, cy), hub_radius, hub_radius)
+
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(color(self.theme["center_outline"]), 1.5))
+        painter.drawEllipse(QPointF(cx, cy), hub_radius, hub_radius)
+
+        ring_radius = hub_radius - max(5.2, hub_radius * 0.095)
+        ring_width = max(4.2, hub_radius * 0.075)
+        painter.setPen(
+            QPen(
+                color(self.theme["bar_track"]),
+                ring_width,
+                Qt.SolidLine,
+                Qt.FlatCap,
             )
+        )
+        painter.drawEllipse(QPointF(cx, cy), ring_radius, ring_radius)
+        hair = QColor(color(self.theme["center_outline"]))
+        hair.setAlpha(int(hair.alpha() * 0.35))
+        painter.setPen(QPen(hair, 1.0))
+        inner_radius = max(2.0, ring_radius - ring_width * 0.95)
+        painter.drawEllipse(QPointF(cx, cy), inner_radius, inner_radius)
+
+        ring_rect = QRectF(
+            cx - ring_radius,
+            cy - ring_radius,
+            ring_radius * 2.0,
+            ring_radius * 2.0,
+        )
+        if level <= 0.002:
+            return
+        if active:
+            halo = QColor(accent)
+            halo.setAlpha(int(60 + 60 * anim))
+            if level >= 0.999:
+                painter.setPen(
+                    QPen(
+                        halo,
+                        ring_width + 5.5,
+                        Qt.SolidLine,
+                        Qt.FlatCap,
+                    )
+                )
+                painter.drawEllipse(
+                    QPointF(cx, cy), ring_radius, ring_radius
+                )
+            else:
+                painter.setPen(
+                    QPen(
+                        halo,
+                        ring_width + 5.5,
+                        Qt.SolidLine,
+                        Qt.RoundCap,
+                    )
+                )
+                painter.drawArc(ring_rect, 90 * 16, int(-360 * 16 * level))
+        arc_color = QColor(accent)
+        if level >= 0.999:
+            painter.setPen(
+                QPen(
+                    arc_color,
+                    ring_width,
+                    Qt.SolidLine,
+                    Qt.FlatCap,
+                )
+            )
+            painter.drawEllipse(QPointF(cx, cy), ring_radius, ring_radius)
+        else:
+            painter.setPen(
+                QPen(
+                    arc_color,
+                    ring_width,
+                    Qt.SolidLine,
+                    Qt.RoundCap,
+                )
+            )
+            painter.drawArc(ring_rect, 90 * 16, int(-360 * 16 * level))
+
+        angle = math.radians(90.0 - 360.0 * level)
+        ex = cx + math.cos(angle) * ring_radius
+        ey = cy - math.sin(angle) * ring_radius
+        knob_glow = QColor(accent)
+        knob_glow.setAlpha(int(70 + 60 * anim))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(knob_glow)
+        knob_radius = ring_width * (0.95 + 0.25 * anim)
+        painter.drawEllipse(QPointF(ex, ey), knob_radius, knob_radius)
+        painter.setBrush(accent)
+        painter.drawEllipse(
+            QPointF(ex, ey), ring_width * 0.56, ring_width * 0.56
+        )
+        painter.setBrush(QColor(255, 255, 255, 130))
+        painter.drawEllipse(
+            QPointF(ex - ring_width * 0.15, ey - ring_width * 0.15),
+            ring_width * 0.18,
+            ring_width * 0.18,
+        )
+
+    def _paint_master_dial(self, painter, cx, cy, radius):
+        anim = max(0.0, min(1.0, self._master_hover_anim))
+        active = anim > 0.02 or self.master_drag
+        muted = bool(self.master_muted)
+        level = max(0.0, min(1.0, float(self.master_volume)))
+        if muted:
+            accent = color(self.theme["muted"])
+            fg = accent
+        else:
+            accent = color(
+                self.theme["ring_hover"] if active else self.theme["ring_fill"]
+            )
+            fg = color(self.theme["accent_text"])
+        s = max(0.70, min(1.10, radius / 74.0))
+
+        painter.save()
+        self._paint_center_hub(
+            painter, cx, cy, radius, level, accent, active=active, anim=anim
+        )
+
+        ix = cx
+        iy = cy - 27.0 * s
+        speaker = QPainterPath()
+        speaker.moveTo(ix - 9.0 * s, iy - 3.4 * s)
+        speaker.lineTo(ix - 4.6 * s, iy - 3.4 * s)
+        speaker.lineTo(ix + 0.8 * s, iy - 8.4 * s)
+        speaker.lineTo(ix + 0.8 * s, iy + 8.4 * s)
+        speaker.lineTo(ix - 4.6 * s, iy + 3.4 * s)
+        speaker.lineTo(ix - 9.0 * s, iy + 3.4 * s)
+        speaker.closeSubpath()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(fg)
+        painter.drawPath(speaker)
+
+        if muted:
+            painter.setPen(
+                QPen(accent, 2.0 * s, Qt.SolidLine, Qt.RoundCap)
+            )
+            painter.drawLine(
+                QPointF(ix + 6.0 * s, iy - 8.5 * s),
+                QPointF(ix - 8.0 * s, iy + 8.5 * s),
+            )
+        else:
+            painter.setBrush(Qt.NoBrush)
+            wave = QColor(accent)
+            wave.setAlpha(
+                int(
+                    95
+                    + 150
+                    * min(1.0, level + (0.18 if active else 0.0))
+                )
+            )
+            painter.setPen(
+                QPen(wave, 1.7 * s, Qt.SolidLine, Qt.RoundCap)
+            )
+            inner_wave = QRectF(
+                ix - 2.0 * s, iy - 5.2 * s, 7.0 * s, 10.4 * s
+            )
+            outer_wave = QRectF(
+                ix - 5.5 * s, iy - 8.6 * s, 14.0 * s, 17.2 * s
+            )
+            painter.drawArc(inner_wave, -52 * 16, 104 * 16)
+            if level > 0.02:
+                painter.drawArc(outer_wave, -50 * 16, 100 * 16)
+
+        main_text = (
+            self.tr("muted_title")
+            if muted
+            else f"{int(round(level * 100))}%"
+        )
+        painter.setPen(accent if muted else color(self.theme["text_dark"]))
+        painter.setFont(self._font(max(11, int(round(19 * s))), bold=True))
+        painter.drawText(
+            QRectF(
+                cx - radius * 0.82,
+                cy - 13.0 * s,
+                radius * 1.64,
+                29.0 * s,
+            ),
+            Qt.AlignCenter,
+            main_text,
+        )
+
+        if muted:
+            caption_color = color(self.theme["muted"])
+        elif active:
+            caption_color = color(self.theme["accent_text"])
+        else:
+            caption_color = color(self.theme["text_soft"])
+        painter.setPen(caption_color)
+        painter.setFont(self._font(max(6, int(round(6.6 * s))), bold=True))
+        painter.drawText(
+            QRectF(
+                cx - radius * 0.8,
+                cy + 15.0 * s,
+                radius * 1.6,
+                13.0 * s,
+            ),
+            Qt.AlignCenter,
+            self.tr("master_volume"),
+        )
+
+        if active and radius >= 64.0:
+            hint_color = color(self.theme["text_soft"])
+            hint_color.setAlpha(int(210 * anim))
+            if hint_color.alpha() > 0:
+                painter.setPen(hint_color)
+                hint = self.tr(
+                    "master_hint_muted" if muted else "master_hint"
+                )
+                painter.setFont(
+                    self._font(max(5, int(round(5.4 * s))))
+                )
+                painter.drawText(
+                    QRectF(
+                        cx - radius * 0.86,
+                        cy + 27.0 * s,
+                        radius * 1.72,
+                        26.0 * s,
+                    ),
+                    Qt.AlignHCenter | Qt.AlignTop,
+                    hint,
+                )
         painter.restore()
 
     def _paint_list_row(self, painter, index, item):
@@ -1910,7 +2307,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             label = label[:23] + "..."
         painter.setFont(self._font(7, bold=True))
         text_width = painter.fontMetrics().horizontalAdvance(label)
-        pill_width = min(206.0, max(78.0, 42.0 + text_width + 10.0))
+        pill_width = min(188.0, max(78.0, 42.0 + text_width + 10.0))
         pill = QRectF(margin, margin, pill_width, OUTPUT_PILL_HEIGHT)
         self._control_rects["output"] = pill
         hovered = self._hover_control == "output"
@@ -2068,7 +2465,11 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
         if event.button() == Qt.RightButton:
             if self.show_settings:
                 return
-            index = self.item_at(event.position())
+            pos = event.position()
+            if self.master_at(pos):
+                self.toggle_master_mute()
+                return
+            index = self.item_at(pos)
             if index >= 0:
                 self.toggle_solo(index)
             else:
@@ -2094,6 +2495,18 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             return
         if control == "output":
             self.open_settings_tab(1)
+            return
+
+        if self.master_at(pos):
+            self.drag_index = -1
+            self.master_drag = True
+            self.master_dragged = False
+            self.master_drag_start_y = pos.y()
+            self.master_drag_start_volume = self.master_volume
+            self.master_hover = True
+            self.hover_index = -1
+            self.setCursor(Qt.SizeVerCursor)
+            self.update()
             return
 
         index = self.item_at(pos)
@@ -2131,6 +2544,16 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             self.move(x, y)
             return
 
+        if self.master_drag:
+            delta = self.master_drag_start_y - pos.y()
+            if abs(delta) > 3:
+                self.master_dragged = True
+            if self.master_dragged:
+                self.change_master_volume(
+                    self.master_drag_start_volume + delta / 200.0
+                )
+            return
+
         if self.drag_index >= 0:
             if self.drag_mode == "slider" and self.config.get("layout") == "list":
                 if abs(pos.x() - self.drag_start_x) > 2:
@@ -2153,12 +2576,23 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
                 self.update()
             return
 
+        over_master = self.master_at(pos)
+        if over_master != self.master_hover:
+            self.master_hover = over_master
+            self.update()
+
         control = self._control_at(pos)
         if control != self._hover_control:
             self._hover_control = control
             self.update()
         if control is not None:
             self.setCursor(Qt.PointingHandCursor)
+            if self.hover_index != -1:
+                self.hover_index = -1
+                self.update()
+            return
+        if over_master:
+            self.setCursor(Qt.SizeVerCursor)
             if self.hover_index != -1:
                 self.hover_index = -1
                 self.update()
@@ -2189,6 +2623,19 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
             self._window_drag_moved = False
             return
 
+        if self.master_drag:
+            was_drag = self.master_dragged
+            self.master_drag = False
+            self.master_dragged = False
+            if not was_drag:
+                self.toggle_master_mute()
+            self.master_hover = self.master_at(event.position())
+            self.setCursor(
+                Qt.SizeVerCursor if self.master_hover else Qt.ArrowCursor
+            )
+            self.update()
+            return
+
         if self.drag_index >= 0:
             if not self.dragged and self.drag_mode != "slider":
                 self.entries[self.drag_index].toggle_mute()
@@ -2199,6 +2646,11 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
     def wheelEvent(self, event):
         if self.show_settings:
             return
+        if self.master_at(event.position()):
+            steps = event.angleDelta().y() / 120.0
+            if steps:
+                self.change_master_volume(self.master_volume + steps * 0.05)
+            return
         index = self.item_at(event.position())
         if index < 0:
             return
@@ -2208,9 +2660,15 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
         self.update()
 
     def leaveEvent(self, event):
-        if not self._window_drag and self.drag_index < 0:
+        if (
+            not self._window_drag
+            and self.drag_index < 0
+            and not self.master_drag
+        ):
             self.hover_index = -1
             self._hover_control = None
+            if self.master_hover:
+                self.master_hover = False
             self.setCursor(Qt.ArrowCursor)
             self.update()
         super().leaveEvent(event)
@@ -2234,6 +2692,8 @@ class MixerController:
         self._commands = queue.Queue()
         self._hotkeys = {}
         self._latest_release = None
+        self._auto_updating = False
+        self._update_downloader = None
         self._tr = make_tr(resolve_language(self.config.get("language", "auto")))
 
         self._queue_timer = QTimer(app)
@@ -2436,16 +2896,106 @@ class MixerController:
 
     def _on_update_result(self, result):
         self._latest_release = result
-        if result.get("available"):
-            self.tray.showMessage(
-                self._tr("update_available"),
-                self._tr(
-                    "update_available_body",
-                    version=result.get("latest", ""),
-                ),
-                QSystemTrayIcon.MessageIcon.Information,
-                9000,
+        if not result.get("available"):
+            return
+        if self._should_auto_update(result):
+            self._start_auto_update(result)
+            return
+        self.tray.showMessage(
+            self._tr("update_available"),
+            self._tr(
+                "update_available_body",
+                version=result.get("latest", ""),
+            ),
+            QSystemTrayIcon.MessageIcon.Information,
+            9000,
+        )
+
+    def _should_auto_update(self, result):
+        if not result or not result.get("available"):
+            return False
+        if not result.get("download_url"):
+            return False
+        if self._auto_updating:
+            return False
+        if not self.config.get("auto_update", True):
+            return False
+        if os.name != "nt" or not getattr(sys, "frozen", False):
+            return False
+        return True
+
+    def try_auto_update(self):
+        result = self._latest_release
+        if result and self._should_auto_update(result):
+            self._start_auto_update(result)
+
+    def _start_auto_update(self, result):
+        if self._auto_updating:
+            return
+        self._auto_updating = True
+        version = result.get("latest", "")
+        self.tray.showMessage(
+            self._tr("update_available"),
+            self._tr("update_auto_body", version=version),
+            QSystemTrayIcon.MessageIcon.Information,
+            6000,
+        )
+        downloader = UpdateDownloader(
+            result.get("download_url", ""),
+            result.get("asset_name") or "SoundPop-Setup.exe",
+            self.app,
+        )
+        self._update_downloader = downloader
+        downloader.finished.connect(self._on_auto_update_downloaded)
+        downloader.failed.connect(self._on_auto_update_failed)
+        downloader.start()
+
+    def _on_auto_update_downloaded(self, path):
+        if not path or not os.path.exists(path):
+            self._on_auto_update_failed("download missing")
+            return
+        window = self.window
+        mode = "show" if (window is not None and window.isVisible()) else "tray"
+        args = [
+            str(path),
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            f"/AUTOUPDATE={mode}",
+        ]
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        try:
+            subprocess.Popen(
+                args,
+                close_fds=True,
+                creationflags=creationflags,
             )
+        except Exception:
+            self._on_auto_update_failed("could not launch installer")
+            return
+        self.tray.showMessage(
+            self._tr("update_available"),
+            self._tr("update_auto_installing"),
+            QSystemTrayIcon.MessageIcon.Information,
+            5000,
+        )
+        QTimer.singleShot(700, self._quit_for_update)
+
+    def _on_auto_update_failed(self, error):
+        self._auto_updating = False
+        self.tray.showMessage(
+            self._tr("update_available"),
+            self._tr("update_auto_error"),
+            QSystemTrayIcon.MessageIcon.Warning,
+            9000,
+        )
+
+    def _quit_for_update(self):
+        self.app.quit()
 
     def quit(self):
         self.app.quit()

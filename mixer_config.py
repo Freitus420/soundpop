@@ -24,6 +24,7 @@ DEFAULTS = {
     "hidden": [],
     "profiles": {},
     "check_updates": True,
+    "auto_update": True,
 }
 
 VALID_THEMES = (
@@ -100,6 +101,7 @@ class Config:
             "always_on_top",
             "reduce_motion",
             "check_updates",
+            "auto_update",
         ):
             if not isinstance(self.data.get(key), bool):
                 self.data[key] = DEFAULTS[key]

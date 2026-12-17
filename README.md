@@ -5,8 +5,8 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requisitos-executar-pelo-código)
 
 **Projeto open source (MIT)** — mixer de volume por aplicativo para Windows com
-visual dinâmico, temas, layouts, efeito de onda de áudio em tempo real e
-controle da saída de áudio do sistema.
+visual dinâmico, temas, layouts, efeito de onda de áudio em tempo real,
+controle da saída de áudio e volume principal do sistema.
 
 ![SoundPop](docs/screenshots/soundpop.png)
 
@@ -14,7 +14,7 @@ controle da saída de áudio do sistema.
 
 Baixe a versão mais recente na página de **Releases** do repositório:
 
-- **Instalador:** `SoundPop-Setup-1.1.0.exe`
+- **Instalador:** `SoundPop-Setup-1.2.0.exe`
 - **Portátil:** `SoundPop.exe`
 
 O instalador permite criar atalho na área de trabalho e iniciar com o Windows
@@ -29,6 +29,14 @@ O instalador permite criar atalho na área de trabalho e iniciar com o Windows
 - **Posição**: centro, 4 cantos ou arrastando livremente a janela.
 - **Onda de áudio**: apps que estão tocando som ganham anéis, equalizador
   circular e brilho sincronizados com o pico real do áudio.
+- **Volume principal no centro da roda**: o centro do layout Roda é um dial de
+  volume geral da saída padrão do Windows, com anel de progresso, brilho,
+  ícone de alto-falante, percentual e estado "Mudo". Role o mouse para ajustar
+  em passos de 5%, arraste para cima/baixo para ajuste contínuo, clique para
+  mutar/desmutar (clique direito também alterna). Passar o mouse em um app
+  continua mostrando as informações dele no centro. Nos layouts Grade e Lista,
+  ou se preferir, use o cartão **Volume principal** na aba Áudio das
+  configurações.
 - **Animação de bolha ao abrir**: os cartões surgem em sequência com um efeito
   de bolha estourando e o centro aparece em seguida; os controles entram por
   último. Pode ser desligada em "Reduzir animações".
@@ -48,8 +56,13 @@ O instalador permite criar atalho na área de trabalho e iniciar com o Windows
   áudio.
 - **Aparência**: transparência da janela (55% a 100%), "Sempre no topo",
   "Reduzir animações", iniciar com o Windows e iniciar minimizado.
-- **Atualização integrada**: verifica novas versões ao iniciar, avisa na
-  bandeja e baixa o instalador direto para a pasta Downloads.
+- **Atualização automática sem confirmação**: verifica novas versões ao
+  iniciar e, quando o SoundPop está rodando pelo executável instalado/portátil,
+  baixa o instalador sozinho, instala em silêncio e reabre o app no mesmo modo
+  (janela visível ou bandeja). Vem ligada por padrão e pode ser desligada em
+  Configurações → Sistema → "Atualizar automaticamente"; desligada, o app
+  apenas avisa na bandeja e permite baixar pelo botão em Configurações →
+  Sistema. Ao rodar pelo código-fonte, só verifica e avisa.
 - **Idiomas**: português (Brasil) e inglês, com detecção automática.
 - **Minimizar para a bandeja**: botão de minimizar no canto superior direito
   (o ícone da bandeja abre/fecha o app).
@@ -88,11 +101,16 @@ O instalador permite criar atalho na área de trabalho e iniciar com o Windows
 | Botão de sliders | abre/fecha as configurações |
 | Botão `—` | minimiza para a bandeja |
 | Botão `✕` | fecha a janela (o app continua na bandeja) |
-| Rolar o mouse sobre um app | ajusta o volume em passos de 5% |
-| Arrastar para cima/baixo sobre um app | ajusta o volume |
+| Rolar o mouse sobre um app | ajusta o volume do app em passos de 5% |
+| Arrastar para cima/baixo sobre um app | ajusta o volume do app |
 | Arrastar a barra na lista | define o volume pela posição |
-| Clique sem arrastar | muta/desmuta o app |
+| Clique sem arrastar em um app | muta/desmuta o app |
 | Clique direito em um app | entra/sai do modo solo |
+| Rolar o mouse no centro da roda | ajusta o volume principal em passos de 5% |
+| Arrastar para cima/baixo no centro da roda | ajusta o volume principal continuamente |
+| Clique no centro da roda | muta/desmuta o volume principal |
+| Clique direito no centro da roda | muta/desmuta o volume principal |
+| Slider / botão na aba Áudio das configurações | ajusta, silencia ou ativa o volume principal (também nos layouts Grade e Lista) |
 | Arrastar o fundo (fora das configurações) | move a janela (salva posição livre) |
 | Clique no fundo / botão direito no fundo / `Esc` | fecha a janela |
 
@@ -132,15 +150,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 Saídas:
 
 - `dist\SoundPop.exe` — executável portátil
-- `dist\installer\SoundPop-Setup-1.1.0.exe` — instalador Inno Setup
+- `dist\installer\SoundPop-Setup-1.2.0.exe` — instalador Inno Setup
 
 O script usa PyInstaller e Inno Setup 6. Também existe o workflow
 `.github/workflows/build.yml`, que gera os artefatos no GitHub Actions e
 publica uma release ao enviar uma tag `v*`:
 
 ```powershell
-git tag v1.1.0
-git push origin v1.1.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
 
 ## Preview sem abrir janela
@@ -159,7 +177,7 @@ soundpop/
   settings_panel.py        painel de configurações em abas
   themes.py                definição dos 7 temas
   mixer_config.py          persistência e sanitização do config.json
-  mixer_audio.py           sessões de áudio, pico e dispositivos de saída
+  mixer_audio.py           sessões de áudio, pico, saída e volume principal
   i18n.py                  traduções em português e inglês
   updater.py               verificação de releases e download do instalador
   startup.py               inicialização automática com o Windows
@@ -178,7 +196,14 @@ soundpop/
 - Se o atalho não funcionar com algum app em foco, execute como administrador.
 - A troca de saída usa a API do Windows e altera a saída padrão para console,
   multimídia e comunicação; alguns drivers podem levar alguns segundos para
-  aplicar a mudança.
+  aplicar a mudança. O volume principal do centro da roda e da aba Áudio segue
+  sempre a saída padrão atual.
+- A atualização automática sem confirmação só baixa e executa o instalador
+  quando o SoundPop está rodando pelo `.exe` empacotado; executando pelo código
+  (`python soundpop.py`), ele apenas verifica e avisa. O instalador é executado
+  com `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` e reabre o SoundPop com
+  `/AUTOUPDATE=show` (janela visível) ou `/AUTOUPDATE=tray` (minimizado na
+  bandeja).
 
 ## Licença
 

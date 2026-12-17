@@ -210,3 +210,35 @@ def set_default_output(device_id):
         return True, ""
     except Exception as exc:
         return False, str(exc)
+
+
+def get_master_state():
+    """Retorna (volume 0..1, mudo) do volume principal da saida padrao."""
+    try:
+        endpoint = AudioUtilities.GetSpeakers().EndpointVolume
+        volume = float(endpoint.GetMasterVolumeLevelScalar())
+        muted = bool(endpoint.GetMute())
+        return max(0.0, min(1.0, volume)), muted
+    except Exception:
+        return None
+
+
+def set_master_volume(value):
+    """Ajusta o volume principal (0..1) da saida padrao do Windows."""
+    try:
+        volume = max(0.0, min(1.0, float(value)))
+        endpoint = AudioUtilities.GetSpeakers().EndpointVolume
+        endpoint.SetMasterVolumeLevelScalar(volume, None)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def set_master_muted(muted):
+    """Muta/desmuta o volume principal da saida padrao do Windows."""
+    try:
+        endpoint = AudioUtilities.GetSpeakers().EndpointVolume
+        endpoint.SetMute(1 if muted else 0, None)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)

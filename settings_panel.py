@@ -390,6 +390,48 @@ class SettingsOverlay(QWidget):
             self._audio_status_label = self._hint(self._audio_message, wrap=True)
             layout.addWidget(self._audio_status_label)
 
+        self.app.refresh_master_state()
+        layout.addSpacing(4)
+        layout.addWidget(self._section(self._t("master_volume")))
+        layout.addWidget(self._hint(self._t("master_settings_hint"), wrap=True))
+        master_card = QFrame(self._content)
+        master_card.setObjectName("SoundPopCard")
+        master_box = QVBoxLayout(master_card)
+        master_box.setContentsMargins(10, 8, 10, 10)
+        master_box.setSpacing(8)
+        master_top = QHBoxLayout()
+        master_top.setSpacing(8)
+        master_percent = QLabel(master_card)
+        master_percent.setProperty("role", "metric")
+        if self.app.master_muted:
+            master_percent.setText(self._t("muted_title"))
+            master_percent.setProperty("muted", True)
+        else:
+            master_percent.setText(
+                f"{int(round(self.app.master_volume * 100))}%"
+            )
+        master_top.addWidget(master_percent)
+        master_top.addStretch(1)
+        mute_master_btn = QPushButton(
+            self._t("unmute") if self.app.master_muted else self._t("master_mute"),
+            master_card,
+        )
+        mute_master_btn.setCursor(Qt.PointingHandCursor)
+        mute_master_btn.clicked.connect(self._toggle_master_muted)
+        master_top.addWidget(mute_master_btn)
+        master_box.addLayout(master_top)
+        master_slider = QSlider(Qt.Horizontal, master_card)
+        master_slider.setRange(0, 100)
+        master_slider.setValue(int(round(self.app.master_volume * 100)))
+        master_slider.setCursor(Qt.PointingHandCursor)
+        master_slider.valueChanged.connect(
+            lambda value, label=master_percent: self._master_volume_changed(
+                value, label
+            )
+        )
+        master_box.addWidget(master_slider)
+        layout.addWidget(master_card)
+
         layout.addWidget(self._section(self._t("quick_actions")))
         actions = QGridLayout()
         actions.setHorizontalSpacing(6)
@@ -447,6 +489,19 @@ class SettingsOverlay(QWidget):
         self.app.toggle_mute_all()
         self._audio_message = ""
         self._later_rebuild()
+
+    def _toggle_master_muted(self):
+        ok, _error = self.app.toggle_master_mute()
+        self._audio_message = "" if ok else self._t("master_error")
+        self._later_rebuild()
+
+    def _master_volume_changed(self, value, label):
+        ok, _error = self.app.change_master_volume(value / 100.0)
+        if self.app.master_muted:
+            return
+        label.setText(f"{int(value)}%")
+        if not ok:
+            self._audio_message = self._t("master_error")
 
     def _reset_all(self):
         self.app.reset_all_volumes()
@@ -541,6 +596,13 @@ class SettingsOverlay(QWidget):
         row.addWidget(self._open_release_btn)
         row.addStretch(1)
         layout.addLayout(row)
+
+        auto_box = QCheckBox(self._t("auto_update"), self._content)
+        auto_box.setCursor(Qt.PointingHandCursor)
+        auto_box.setChecked(bool(self.app.config.get("auto_update", True)))
+        auto_box.toggled.connect(self.app.set_auto_update)
+        layout.addWidget(auto_box)
+        layout.addWidget(self._hint(self._t("auto_update_hint"), wrap=True))
 
         if self._can_use_download():
             self._download_btn = self._action_button(
